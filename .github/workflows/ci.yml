@@ -63,7 +63,7 @@ jobs:
           xvfb-run -a cargo test --all-features opens_and_presents
 
   ape:
-    name: APE build, run on Linux and under Wine
+    name: APE build and run on Linux
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -93,15 +93,9 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
           xvfb-run -a sh target/hello.com
-      - name: Run APE under Wine (Windows PE path), assert OS detection
-        timeout-minutes: 10
-        env:
-          COSMO_EXPECT_OS: Windows
-          WINEDEBUG: -all
-          WINEDLLOVERRIDES: mscoree,mshtml=
-        run: |
-          sudo apt-get install -y -qq --no-install-recommends wine64 xvfb
-          timeout 120 xvfb-run -a wine64 target/hello.com
+      # Wine execution of the APE hangs in prefix creation on the runner
+      # (proven 2026-12-29, runs 52636391514/52637012809); the Windows PE
+      # path is proven by the windows-latest native job instead.
       - uses: actions/upload-artifact@v4
         with:
           name: hello-ape
