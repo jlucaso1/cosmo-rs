@@ -8,27 +8,104 @@
 //! the declarations are only emitted under `cfg(cosmo)`, which the APE build
 //! route sets. Native builds get the same API backed by host detection, so
 //! application code does not change between the two.
+//!
+//! Note: Cosmopolitan's `IsLinux()`/`IsWindows()`/... are C macros over the
+//! `__hostos` bitmask, not functions. This layer reads the bitmask directly
+//! and exposes the same predicates as real Rust functions.
 
 #![allow(non_snake_case)]
 
-#[cfg(cosmo)]
 use core::ffi::c_void;
 
-#[cfg(cosmo)]
-extern "C" {
-    pub fn IsLinux() -> i32;
-    pub fn IsWindows() -> i32;
-    pub fn IsXnu() -> i32;
-    pub fn IsFreebsd() -> i32;
-    pub fn IsOpenbsd() -> i32;
-    pub fn IsNetbsd() -> i32;
+/// Host OS bits, as Cosmopolitan's `libc/dce.h` defines them.
+pub mod hostos {
+    pub const LINUX: i32 = 1;
+    pub const METAL: i32 = 2;
+    pub const WINDOWS: i32 = 4;
+    pub const XNU: i32 = 8;
+    pub const OPENBSD: i32 = 16;
+    pub const FREEBSD: i32 = 32;
+    pub const NETBSD: i32 = 64;
+}
 
-    /// Load a host shared library. On Windows this loads system DLLs; on
-    /// Linux it needs a host helper and is avoided by design (wire
-    /// protocols instead of host libraries).
+#[cfg(cosmo)]
+unsafe extern "C" {
+    static __hostos: i32;
+
+    /// Load a host shared library. On Windows this loads system DLLs, on
+    /// macOS system frameworks; on Linux it needs a host helper and is
+    /// avoided by design (wire protocols instead of host libraries).
     pub fn cosmo_dlopen(path: *const u8, mode: i32) -> *mut c_void;
     pub fn cosmo_dlsym(handle: *mut c_void, name: *const u8) -> *mut c_void;
     pub fn cosmo_dlclose(handle: *mut c_void) -> i32;
+}
+
+/// The raw `__hostos` bitmask inside an APE; `0` in a native build, where
+/// the host is known at compile time instead.
+pub fn hostos_bits() -> i32 {
+    #[cfg(cosmo)]
+    {
+        // SAFETY: `__hostos` is a const int the Cosmopolitan runtime sets
+        // before main; reading it is always valid inside an APE.
+        unsafe { __hostos }
+    }
+    #[cfg(not(cosmo))]
+    {
+        0
+    }
+}
+
+pub fn is_linux() -> bool {
+    hostos_bits() & hostos::LINUX != 0
+}
+pub fn is_windows() -> bool {
+    hostos_bits() & hostos::WINDOWS != 0
+}
+pub fn is_xnu() -> bool {
+    hostos_bits() & hostos::XNU != 0
+}
+pub fn is_freebsd() -> bool {
+    hostos_bits() & hostos::FREEBSD != 0
+}
+pub fn is_openbsd() -> bool {
+    hostos_bits() & hostos::OPENBSD != 0
+}
+pub fn is_netbsd() -> bool {
+    hostos_bits() & hostos::NETBSD != 0
+}
+
+/// Load a host library by path inside an APE. Returns null on failure and
+/// in native builds, where backends link the host library directly.
+pub fn dlopen(path: &core::ffi::CStr) -> *mut c_void {
+    #[cfg(cosmo)]
+    {
+        // SAFETY: path is a valid NUL-terminated string; cosmo_dlopen
+        // reports failure as null.
+        unsafe { cosmo_dlopen(path.as_ptr().cast(), RTLD_NOW) }
+    }
+    #[cfg(not(cosmo))]
+    {
+        let _ = path;
+        core::ptr::null_mut()
+    }
+}
+
+/// Resolve a symbol from a handle returned by [`dlopen`].
+///
+/// # Safety
+/// The caller must transmute the result to the symbol's real signature;
+/// calling through a wrong signature is undefined behavior.
+pub unsafe fn dlsym(handle: *mut c_void, name: &core::ffi::CStr) -> *mut c_void {
+    #[cfg(cosmo)]
+    {
+        // SAFETY: forwarded contract; name is NUL-terminated.
+        unsafe { cosmo_dlsym(handle, name.as_ptr().cast()) }
+    }
+    #[cfg(not(cosmo))]
+    {
+        let _ = (handle, name);
+        core::ptr::null_mut()
+    }
 }
 
 /// `RTLD_NOW` as Cosmopolitan spells it; normalized here so callers never

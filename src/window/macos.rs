@@ -1,0 +1,557 @@
+//! macOS backend: AppKit through the Objective-C runtime.
+//!
+//! Inside an APE the runtime and AppKit are loaded with `cosmo_dlopen`;
+//! in a native macOS build they are linked directly. Either way the same
+//! function-pointer table drives `objc_msgSend`, so there is one code
+//! path and no Objective-C source anywhere.
+//!
+//! Present copies the framebuffer into an `NSBitmapImageRep` shown by an
+//! `NSImageView`. Events are pulled from `NSApplication`'s queue and
+//! translated; the translation and keycode table are pure and unit-tested
+//! on every platform.
+
+use super::{Error, Event, Framebuffer, Window, WindowOptions};
+
+/// NSEvent types we translate.
+pub mod event_type {
+    pub const LEFT_MOUSE_DOWN: u64 = 1;
+    pub const LEFT_MOUSE_UP: u64 = 2;
+    pub const RIGHT_MOUSE_DOWN: u64 = 3;
+    pub const RIGHT_MOUSE_UP: u64 = 4;
+    pub const MOUSE_MOVED: u64 = 5;
+    pub const KEY_DOWN: u64 = 10;
+    pub const KEY_UP: u64 = 11;
+    pub const FLAGS_CHANGED: u64 = 12;
+    pub const SCROLL_WHEEL: u64 = 22;
+    pub const OTHER_MOUSE_DOWN: u64 = 25;
+    pub const OTHER_MOUSE_UP: u64 = 26;
+}
+
+/// Map a macOS virtual keycode to the evdev-style numbering the other
+/// backends report. Unknown keys pass through offset so they stay unique.
+pub fn keycode(mac: u16) -> u32 {
+    // ANSI layout subset; values are evdev KEY_* codes.
+    match mac {
+        0x00 => 30,  // A
+        0x01 => 31,  // S
+        0x02 => 32,  // D
+        0x03 => 33,  // F
+        0x04 => 35,  // H
+        0x05 => 34,  // G
+        0x06 => 44,  // Z
+        0x07 => 45,  // X
+        0x08 => 46,  // C
+        0x09 => 47,  // V
+        0x0B => 48,  // B
+        0x0C => 16,  // Q
+        0x0D => 17,  // W
+        0x0E => 18,  // E
+        0x0F => 19,  // R
+        0x10 => 21,  // Y
+        0x11 => 20,  // T
+        0x12 => 2,   // 1
+        0x13 => 3,   // 2
+        0x14 => 4,   // 3
+        0x15 => 5,   // 4
+        0x16 => 7,   // 6
+        0x17 => 6,   // 5
+        0x18 => 13,  // =
+        0x19 => 10,  // 9
+        0x1A => 8,   // 7
+        0x1B => 12,  // -
+        0x1C => 9,   // 8
+        0x1D => 11,  // 0
+        0x1E => 27,  // ]
+        0x1F => 24,  // O
+        0x20 => 22,  // U
+        0x21 => 26,  // [
+        0x22 => 23,  // I
+        0x23 => 25,  // P
+        0x24 => 28,  // Return
+        0x25 => 38,  // L
+        0x26 => 36,  // J
+        0x27 => 40,  // '
+        0x28 => 37,  // K
+        0x29 => 39,  // ;
+        0x2A => 43,  // backslash
+        0x2B => 51,  // ,
+        0x2C => 53,  // /
+        0x2D => 49,  // N
+        0x2E => 50,  // M
+        0x2F => 52,  // .
+        0x30 => 15,  // Tab
+        0x31 => 57,  // Space
+        0x32 => 41,  // `
+        0x33 => 14,  // Delete (backspace)
+        0x35 => 1,   // Escape
+        0x7B => 105, // Left
+        0x7C => 106, // Right
+        0x7D => 108, // Down
+        0x7E => 103, // Up
+        _ => 0x1000 + mac as u32,
+    }
+}
+
+/// Translate one NSEvent's extracted fields to a normalized event. Pure.
+/// Coordinates are window-local with a top-left origin (the caller flips
+/// AppKit's bottom-left origin).
+pub fn translate(kind: u64, key_code: u16, x: i32, y: i32, scroll_dy: i32) -> Option<Event> {
+    match kind {
+        event_type::KEY_DOWN => Some(Event::Key {
+            code: keycode(key_code),
+            pressed: true,
+        }),
+        event_type::KEY_UP => Some(Event::Key {
+            code: keycode(key_code),
+            pressed: false,
+        }),
+        event_type::MOUSE_MOVED => Some(Event::PointerMotion { x, y }),
+        event_type::LEFT_MOUSE_DOWN | event_type::LEFT_MOUSE_UP => Some(Event::PointerButton {
+            button: 1,
+            pressed: kind == event_type::LEFT_MOUSE_DOWN,
+            x,
+            y,
+        }),
+        event_type::OTHER_MOUSE_DOWN | event_type::OTHER_MOUSE_UP => Some(Event::PointerButton {
+            button: 2,
+            pressed: kind == event_type::OTHER_MOUSE_DOWN,
+            x,
+            y,
+        }),
+        event_type::RIGHT_MOUSE_DOWN | event_type::RIGHT_MOUSE_UP => Some(Event::PointerButton {
+            button: 3,
+            pressed: kind == event_type::RIGHT_MOUSE_DOWN,
+            x,
+            y,
+        }),
+        event_type::SCROLL_WHEEL => Some(Event::Scroll {
+            dx: 0,
+            dy: scroll_dy,
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(all(feature = "std", any(target_os = "macos", cosmo)))]
+mod imp {
+    use super::*;
+    use core::ffi::c_void;
+
+    type Id = *mut c_void;
+    type Sel = *mut c_void;
+    type Class = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Point {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Size {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Rect {
+        origin: Point,
+        size: Size,
+    }
+
+    /// Objective-C runtime entry points: linked natively, `cosmo_dlsym`
+    /// inside an APE. `msg_send` is transmuted per call signature, which
+    /// is how the runtime is meant to be used from C-like languages.
+    struct Runtime {
+        get_class: unsafe extern "C" fn(*const u8) -> Class,
+        sel: unsafe extern "C" fn(*const u8) -> Sel,
+        msg_send: *mut c_void,
+    }
+
+    #[cfg(target_os = "macos")]
+    fn load_runtime() -> Option<Runtime> {
+        #[link(name = "objc")]
+        unsafe extern "C" {
+            fn objc_getClass(name: *const u8) -> Class;
+            fn sel_registerName(name: *const u8) -> Sel;
+            fn objc_msgSend();
+        }
+        // Force AppKit to load so its classes register.
+        #[link(name = "AppKit", kind = "framework")]
+        unsafe extern "C" {
+            static NSApp: Id;
+        }
+        let _ = unsafe { NSApp };
+        Some(Runtime {
+            get_class: objc_getClass,
+            sel: sel_registerName,
+            msg_send: objc_msgSend as *mut c_void,
+        })
+    }
+
+    #[cfg(all(cosmo, not(target_os = "macos")))]
+    fn load_runtime() -> Option<Runtime> {
+        let objc = crate::sys::dlopen(c"/usr/lib/libobjc.A.dylib");
+        let appkit = crate::sys::dlopen(c"/System/Library/Frameworks/AppKit.framework/AppKit");
+        if objc.is_null() || appkit.is_null() {
+            return None;
+        }
+        // SAFETY: signatures match the Objective-C runtime declarations.
+        unsafe {
+            let get_class = crate::sys::dlsym(objc, c"objc_getClass");
+            let sel = crate::sys::dlsym(objc, c"sel_registerName");
+            let msg_send = crate::sys::dlsym(objc, c"objc_msgSend");
+            if get_class.is_null() || sel.is_null() || msg_send.is_null() {
+                return None;
+            }
+            Some(Runtime {
+                get_class: core::mem::transmute_copy(&get_class),
+                sel: core::mem::transmute_copy(&sel),
+                msg_send,
+            })
+        }
+    }
+
+    impl Runtime {
+        fn class(&self, name: &core::ffi::CStr) -> Class {
+            // SAFETY: name is NUL-terminated; unknown class returns null.
+            unsafe { (self.get_class)(name.as_ptr().cast()) }
+        }
+        fn sel(&self, name: &core::ffi::CStr) -> Sel {
+            // SAFETY: name is NUL-terminated.
+            unsafe { (self.sel)(name.as_ptr().cast()) }
+        }
+        /// `objc_msgSend` with a caller-chosen signature.
+        ///
+        /// # Safety
+        /// `F` must be the exact signature of the method being invoked.
+        unsafe fn send<F>(&self) -> F {
+            // SAFETY: forwarded contract; msg_send is objc_msgSend.
+            unsafe { core::mem::transmute_copy(&self.msg_send) }
+        }
+        fn msg_id(&self, recv: Id, sel: &core::ffi::CStr) -> Id {
+            type F = unsafe extern "C" fn(Id, Sel) -> Id;
+            // SAFETY: methods called through here return an object.
+            unsafe { self.send::<F>()(recv, self.sel(sel)) }
+        }
+        fn msg_void_id(&self, recv: Id, sel: &core::ffi::CStr, arg: Id) {
+            type F = unsafe extern "C" fn(Id, Sel, Id);
+            // SAFETY: methods called through here take one object.
+            unsafe { self.send::<F>()(recv, self.sel(sel), arg) }
+        }
+        fn msg_void_i64(&self, recv: Id, sel: &core::ffi::CStr, arg: i64) {
+            type F = unsafe extern "C" fn(Id, Sel, i64);
+            // SAFETY: methods called through here take one integer.
+            unsafe { self.send::<F>()(recv, self.sel(sel), arg) }
+        }
+        fn msg_bool(&self, recv: Id, sel: &core::ffi::CStr) -> bool {
+            type F = unsafe extern "C" fn(Id, Sel) -> i8;
+            // SAFETY: methods called through here return BOOL.
+            unsafe { self.send::<F>()(recv, self.sel(sel)) != 0 }
+        }
+        fn nsstring(&self, s: &str) -> Id {
+            let cls = self.class(c"NSString");
+            type F = unsafe extern "C" fn(Id, Sel, *const u8, usize) -> Id;
+            // SAFETY: initWithBytes:length:encoding: (UTF-8 = 4) on an
+            // allocated NSString; bytes are valid for the call.
+            unsafe {
+                let alloc = self.msg_id(cls, c"alloc");
+                self.send::<F>()(
+                    alloc,
+                    self.sel(c"initWithBytes:length:encoding:"),
+                    s.as_ptr(),
+                    s.len(),
+                )
+            }
+        }
+    }
+
+    pub struct MacosWindow {
+        rt: Runtime,
+        app: Id,
+        window: Id,
+        image_view: Id,
+        width: u32,
+        height: u32,
+        close_sent: bool,
+    }
+
+    pub fn open(options: WindowOptions<'_>) -> Result<MacosWindow, Error> {
+        let rt = load_runtime().ok_or(Error::Unsupported)?;
+        let (w, h) = (options.width.max(1), options.height.max(1));
+        // SAFETY: every send below matches the AppKit method signature;
+        // objects are retained by the app/window hierarchy.
+        unsafe {
+            let app_cls = rt.class(c"NSApplication");
+            if app_cls.is_null() {
+                return Err(Error::ConnectFailed);
+            }
+            let app = rt.msg_id(app_cls, c"sharedApplication");
+            rt.msg_void_i64(app, c"setActivationPolicy:", 0); // Regular
+            rt.msg_id(app, c"finishLaunching");
+
+            let rect = Rect {
+                origin: Point { x: 0.0, y: 0.0 },
+                size: Size {
+                    width: w as f64,
+                    height: h as f64,
+                },
+            };
+            let win_cls = rt.class(c"NSWindow");
+            let window = rt.msg_id(win_cls, c"alloc");
+            type InitWin = unsafe extern "C" fn(Id, Sel, Rect, u64, u64, i8) -> Id;
+            let window = rt.send::<InitWin>()(
+                window,
+                rt.sel(c"initWithContentRect:styleMask:backing:defer:"),
+                rect,
+                1 | 2 | 8, // titled | closable | resizable
+                2,         // NSBackingStoreBuffered
+                0,
+            );
+            if window.is_null() {
+                return Err(Error::ConnectFailed);
+            }
+            type SetBool = unsafe extern "C" fn(Id, Sel, i8);
+            rt.send::<SetBool>()(window, rt.sel(c"setReleasedWhenClosed:"), 0);
+            rt.msg_void_id(window, c"setTitle:", rt.nsstring(options.title));
+            rt.msg_void_i64(window, c"setAcceptsMouseMovedEvents:", 1);
+
+            let view_cls = rt.class(c"NSImageView");
+            let view = rt.msg_id(view_cls, c"alloc");
+            type InitView = unsafe extern "C" fn(Id, Sel, Rect) -> Id;
+            let view = rt.send::<InitView>()(view, rt.sel(c"initWithFrame:"), rect);
+            rt.msg_void_id(window, c"setContentView:", view);
+            rt.msg_void_id(window, c"orderFront:", core::ptr::null_mut());
+            rt.msg_id(window, c"makeKeyWindow");
+            type SetBool2 = unsafe extern "C" fn(Id, Sel, i8);
+            rt.send::<SetBool2>()(app, rt.sel(c"activateIgnoringOtherApps:"), 1);
+
+            Ok(MacosWindow {
+                rt,
+                app,
+                window,
+                image_view: view,
+                width: w,
+                height: h,
+                close_sent: false,
+            })
+        }
+    }
+
+    impl Window for MacosWindow {
+        fn size(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        fn present(&mut self, frame: &Framebuffer<'_>) -> Result<(), Error> {
+            let (w, h) = (self.width.min(frame.width), self.height.min(frame.height));
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            // SAFETY: sends match AppKit signatures; the rep owns its
+            // bitmap buffer, which we fill before handing it to the view.
+            unsafe {
+                let rep_cls = self.rt.class(c"NSBitmapImageRep");
+                let rep = self.rt.msg_id(rep_cls, c"alloc");
+                type InitRep = unsafe extern "C" fn(
+                    Id,
+                    Sel,
+                    *mut *mut u8,
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                    i8,
+                    i8,
+                    Id,
+                    i64,
+                    i64,
+                ) -> Id;
+                let rep = self.rt.send::<InitRep>()(
+                    rep,
+                    self.rt.sel(
+                        c"initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:",
+                    ),
+                    core::ptr::null_mut(),
+                    w as i64,
+                    h as i64,
+                    8,
+                    4,
+                    1,
+                    0,
+                    self.rt.nsstring("NSDeviceRGBColorSpace"),
+                    (w * 4) as i64,
+                    32,
+                );
+                if rep.is_null() {
+                    return Err(Error::Closed);
+                }
+                type BitmapData = unsafe extern "C" fn(Id, Sel) -> *mut u8;
+                let data = self.rt.send::<BitmapData>()(rep, self.rt.sel(c"bitmapData"));
+                if data.is_null() {
+                    return Err(Error::Closed);
+                }
+                let dst = std::slice::from_raw_parts_mut(data, (w * h * 4) as usize);
+                for y in 0..h as usize {
+                    let src = y * frame.stride as usize;
+                    for x in 0..w as usize {
+                        let px = frame.pixels.get(src + x).copied().unwrap_or(0);
+                        let o = (y * w as usize + x) * 4;
+                        dst[o] = (px >> 16) as u8; // R
+                        dst[o + 1] = (px >> 8) as u8; // G
+                        dst[o + 2] = px as u8; // B
+                        dst[o + 3] = (px >> 24) as u8; // A
+                    }
+                }
+                let img_cls = self.rt.class(c"NSImage");
+                let image = self.rt.msg_id(img_cls, c"alloc");
+                type InitImg = unsafe extern "C" fn(Id, Sel, Size) -> Id;
+                let image = self.rt.send::<InitImg>()(
+                    image,
+                    self.rt.sel(c"initWithSize:"),
+                    Size {
+                        width: w as f64,
+                        height: h as f64,
+                    },
+                );
+                self.rt.msg_void_id(image, c"addRepresentation:", rep);
+                self.rt.msg_void_id(self.image_view, c"setImage:", image);
+            }
+            Ok(())
+        }
+
+        fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
+            let mut delivered = 0;
+            // Close button: window hides itself (releasedWhenClosed = NO).
+            if !self.close_sent && !self.rt.msg_bool(self.window, c"isVisible") {
+                self.close_sent = true;
+                sink(Event::Close);
+                delivered += 1;
+            }
+            // Resize: compare content size with what we last reported.
+            type FrameFn = unsafe extern "C" fn(Id, Sel) -> Rect;
+            // SAFETY: frame returns NSRect by value (stret on x86_64 is
+            // handled by objc_msgSend's ABI for this signature).
+            let frame =
+                unsafe { self.rt.send::<FrameFn>()(self.image_view, self.rt.sel(c"frame")) };
+            let (w, h) = (frame.size.width as u32, frame.size.height as u32);
+            if w > 0 && h > 0 && (w != self.width || h != self.height) {
+                self.width = w;
+                self.height = h;
+                sink(Event::Resize {
+                    width: w,
+                    height: h,
+                });
+                delivered += 1;
+            }
+            loop {
+                // nextEventMatchingMask:untilDate:inMode:dequeue:
+                type NextEvent = unsafe extern "C" fn(Id, Sel, u64, Id, Id, i8) -> Id;
+                // SAFETY: mask = NSEventMaskAny, nil date = no wait,
+                // mode = NSDefaultRunLoopMode string constant value is
+                // obtained from the runtime below via nsstring equality
+                // workaround: AppKit compares modes by string equality.
+                let event = unsafe {
+                    self.rt.send::<NextEvent>()(
+                        self.app,
+                        self.rt
+                            .sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),
+                        u64::MAX,
+                        core::ptr::null_mut(),
+                        self.rt.nsstring("kCFRunLoopDefaultMode"),
+                        1,
+                    )
+                };
+                if event.is_null() {
+                    break;
+                }
+                type U64Fn = unsafe extern "C" fn(Id, Sel) -> u64;
+                type U16Fn = unsafe extern "C" fn(Id, Sel) -> u16;
+                type PointFn = unsafe extern "C" fn(Id, Sel) -> Point;
+                type F64Fn = unsafe extern "C" fn(Id, Sel) -> f64;
+                // SAFETY: NSEvent accessors with these signatures.
+                let (kind, key, loc, dy) = unsafe {
+                    (
+                        self.rt.send::<U64Fn>()(event, self.rt.sel(c"type")),
+                        self.rt.send::<U16Fn>()(event, self.rt.sel(c"keyCode")),
+                        self.rt.send::<PointFn>()(event, self.rt.sel(c"locationInWindow")),
+                        self.rt.send::<F64Fn>()(event, self.rt.sel(c"scrollingDeltaY")),
+                    )
+                };
+                let x = loc.x as i32;
+                let y = self.height as i32 - loc.y as i32;
+                if let Some(ev) = translate(kind, key, x, y, dy as i32) {
+                    sink(ev);
+                    delivered += 1;
+                }
+                self.rt.msg_void_id(self.app, c"sendEvent:", event);
+            }
+            Ok(delivered)
+        }
+    }
+}
+
+#[cfg(all(feature = "std", any(target_os = "macos", cosmo)))]
+pub use imp::MacosWindow;
+
+#[cfg(all(feature = "std", any(target_os = "macos", cosmo)))]
+pub fn open(options: WindowOptions<'_>) -> Result<MacosWindow, Error> {
+    imp::open(options)
+}
+
+#[cfg(not(all(feature = "std", any(target_os = "macos", cosmo))))]
+pub struct MacosWindow;
+
+#[cfg(not(all(feature = "std", any(target_os = "macos", cosmo))))]
+impl Window for MacosWindow {
+    fn size(&self) -> (u32, u32) {
+        (0, 0)
+    }
+    fn present(&mut self, _frame: &Framebuffer<'_>) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+    fn poll(&mut self, _sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
+        Err(Error::Unsupported)
+    }
+}
+
+#[cfg(not(all(feature = "std", any(target_os = "macos", cosmo))))]
+pub fn open(_options: WindowOptions<'_>) -> Result<MacosWindow, Error> {
+    Err(Error::Unsupported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keycode_table() {
+        assert_eq!(keycode(0x00), 30); // A
+        assert_eq!(keycode(0x24), 28); // Return
+        assert_eq!(keycode(0x35), 1); // Escape
+        assert_eq!(keycode(0x7B), 105); // Left
+        assert!(keycode(0xFF) >= 0x1000);
+    }
+
+    #[test]
+    fn translate_events() {
+        assert_eq!(
+            translate(event_type::KEY_DOWN, 0x00, 0, 0, 0),
+            Some(Event::Key {
+                code: 30,
+                pressed: true
+            })
+        );
+        assert_eq!(
+            translate(event_type::LEFT_MOUSE_DOWN, 0, 10, 20, 0),
+            Some(Event::PointerButton {
+                button: 1,
+                pressed: true,
+                x: 10,
+                y: 20
+            })
+        );
+        assert_eq!(translate(999, 0, 0, 0, 0), None);
+    }
+}

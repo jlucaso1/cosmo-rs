@@ -1,19 +1,26 @@
 //! Window, input and software present.
 //!
 //! One contract, one backend per OS, picked at runtime inside an APE:
-//! - Linux: X11 and Wayland wire protocols over sockets. No host libraries,
-//!   no `dlopen`, nothing to install.
-//! - Windows: Win32 through `cosmo_dlopen` on system DLLs, which always
-//!   exist; nothing is embedded or extracted.
+//! - Linux/BSD: X11 and Wayland wire protocols over sockets. No host
+//!   libraries, no `dlopen`, nothing to install.
+//! - Windows: Win32 through `cosmo_dlopen` on system DLLs inside an APE,
+//!   direct linking in a native build. Nothing is embedded or extracted.
+//! - macOS: AppKit through the Objective-C runtime, loaded with
+//!   `cosmo_dlopen` inside an APE, linked directly in a native build.
 //!
 //! Present is a CPU framebuffer. That is deliberate: GPU access from an APE
 //! means loading host drivers, which is a separate, later feature. A CPU
 //! renderer (for example a SIMD software rasterizer) plugs in by writing
 //! pixels and calling [`Window::present`].
-//!
-//! Status: the contract below is the stable surface backends implement.
-//! Backend implementations are in progress; [`open`] currently reports
-//! [`Error::Unsupported`] until the first backend lands.
+
+#[cfg(feature = "macos")]
+pub mod macos;
+#[cfg(feature = "wayland")]
+pub mod wayland;
+#[cfg(feature = "win32")]
+pub mod win32;
+#[cfg(feature = "x11")]
+pub mod x11;
 
 /// A CPU framebuffer handed to the window for presentation.
 /// Pixels are `0xAARRGGBB`, rows are `stride` pixels apart.
@@ -38,7 +45,7 @@ impl Framebuffer<'_> {
 
 /// Input and lifecycle events, normalized across backends.
 /// Key codes are evdev-style scancodes on Linux and mapped to the same
-/// numbering on Windows, so application code sees one table.
+/// numbering on Windows and macOS, so application code sees one table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     Close,
@@ -70,9 +77,9 @@ pub enum Event {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// No backend for this OS/display yet, or the feature was not enabled.
+    /// No backend for this OS/display, or the feature was not enabled.
     Unsupported,
-    /// The display server or Win32 refused the connection/window.
+    /// The display server or OS refused the connection/window.
     ConnectFailed,
     /// The window was closed by the user or the display went away.
     Closed,
@@ -81,7 +88,7 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
-            Error::Unsupported => "no window backend for this platform yet",
+            Error::Unsupported => "no window backend for this platform",
             Error::ConnectFailed => "failed to connect to the display",
             Error::Closed => "window closed",
         })
@@ -123,23 +130,55 @@ pub trait Window {
 /// Open a window with the backend for the current OS.
 ///
 /// Inside an APE the backend is chosen by runtime OS detection; the
-/// `x11`/`wayland`/`win32` features decide which backends are compiled in,
-/// so an application that only ships Linux+Windows pays for nothing else.
-pub fn open(_options: WindowOptions<'_>) -> Result<impl Window, Error> {
-    Err::<StubWindow, _>(Error::Unsupported)
-}
-
-struct StubWindow;
-
-impl Window for StubWindow {
-    fn size(&self) -> (u32, u32) {
-        (0, 0)
-    }
-    fn present(&mut self, _frame: &Framebuffer<'_>) -> Result<(), Error> {
-        Err(Error::Unsupported)
-    }
-    fn poll(&mut self, _sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
-        Err(Error::Unsupported)
+/// `x11`/`wayland`/`win32`/`macos` features decide which backends are
+/// compiled in, so an application that only ships Linux+Windows pays for
+/// nothing else. On Linux, Wayland is preferred when `WAYLAND_DISPLAY` is
+/// set, X11 otherwise.
+#[cfg(feature = "std")]
+pub fn open(options: WindowOptions<'_>) -> Result<Box<dyn Window>, Error> {
+    use crate::os::Os;
+    match Os::current() {
+        Os::Windows => {
+            #[cfg(feature = "win32")]
+            {
+                win32::open(options).map(|w| Box::new(w) as Box<dyn Window>)
+            }
+            #[cfg(not(feature = "win32"))]
+            {
+                let _ = options;
+                Err(Error::Unsupported)
+            }
+        }
+        Os::MacOs => {
+            #[cfg(feature = "macos")]
+            {
+                macos::open(options).map(|w| Box::new(w) as Box<dyn Window>)
+            }
+            #[cfg(not(feature = "macos"))]
+            {
+                let _ = options;
+                Err(Error::Unsupported)
+            }
+        }
+        Os::Linux | Os::FreeBsd | Os::OpenBsd | Os::NetBsd => {
+            #[cfg(feature = "wayland")]
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                return wayland::open(options).map(|w| Box::new(w) as Box<dyn Window>);
+            }
+            #[cfg(feature = "x11")]
+            {
+                x11::open(options).map(|w| Box::new(w) as Box<dyn Window>)
+            }
+            #[cfg(not(feature = "x11"))]
+            {
+                let _ = options;
+                Err(Error::Unsupported)
+            }
+        }
+        Os::Unknown => {
+            let _ = options;
+            Err(Error::Unsupported)
+        }
     }
 }
 
@@ -161,13 +200,5 @@ mod tests {
         assert_eq!(pixels[1], 0xFF112233);
         assert_eq!(pixels[2], 0);
         assert_eq!(pixels[4], 0xFF112233);
-    }
-
-    #[test]
-    fn open_is_honestly_unsupported_until_backends_land() {
-        assert!(matches!(
-            open(WindowOptions::default()),
-            Err(Error::Unsupported)
-        ));
     }
 }

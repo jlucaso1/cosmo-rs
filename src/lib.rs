@@ -18,12 +18,12 @@
 //!
 //! ```toml
 //! [dependencies]
-//! cosmo-rs = { git = "https://github.com/jlucaso1/cosmo-rs", features = ["window", "x11", "wayland", "win32"] }
+//! cosmo-rs = { git = "https://github.com/jlucaso1/cosmo-rs", features = ["window", "x11", "wayland", "win32", "macos"] }
 //! ```
 //!
-//! Status: early. The runtime layer and the window contract exist; backends
-//! and the APE build route are being brought up. See the README for what is
-//! verified and what is stubbed.
+//! Status: backends for X11, Wayland, Win32 and macOS exist and the APE
+//! route is verified end to end. See the README platform matrix for what
+//! is executed in CI versus compile-only.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_op_in_unsafe_fn)]

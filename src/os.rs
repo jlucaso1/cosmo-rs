@@ -22,25 +22,23 @@ impl Os {
     pub fn current() -> Self {
         #[cfg(cosmo)]
         {
-            // SAFETY: the Is* queries are pure runtime checks in
-            // Cosmopolitan; they take no arguments and cannot fail.
-            unsafe {
-                if crate::sys::IsWindows() != 0 {
+            {
+                if crate::sys::is_windows() {
                     return Os::Windows;
                 }
-                if crate::sys::IsLinux() != 0 {
+                if crate::sys::is_linux() {
                     return Os::Linux;
                 }
-                if crate::sys::IsXnu() != 0 {
+                if crate::sys::is_xnu() {
                     return Os::MacOs;
                 }
-                if crate::sys::IsFreebsd() != 0 {
+                if crate::sys::is_freebsd() {
                     return Os::FreeBsd;
                 }
-                if crate::sys::IsOpenbsd() != 0 {
+                if crate::sys::is_openbsd() {
                     return Os::OpenBsd;
                 }
-                if crate::sys::IsNetbsd() != 0 {
+                if crate::sys::is_netbsd() {
                     return Os::NetBsd;
                 }
             }

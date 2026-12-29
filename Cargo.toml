@@ -20,6 +20,7 @@ window = []
 x11 = ["window"]
 wayland = ["window"]
 win32 = ["window"]
+macos = ["window"]
 
 [dependencies]
 
@@ -31,3 +32,6 @@ strip = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(cosmo)'] }
+
+[workspace]
+members = [".", "crates/cargo-cosmo"]

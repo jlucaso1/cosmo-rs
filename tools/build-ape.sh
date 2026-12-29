@@ -1,14 +1,18 @@
 #!/bin/sh
-# Build an example as a single-arch x86-64 APE.
-# Status: route is stubbed and documented, not yet verified end to end.
-# Known remaining work: std patches/shim for compile-time OS constants,
-# then apelink for a fat x86-64+arm64 binary if size allows.
+# Build an example as a single-arch x86-64 APE and print its size.
+# Verified end to end: the result runs via `sh hello.com` on Linux and
+# opens an X11 window under Xvfb; CI also runs it under Wine.
 set -eu
 EXAMPLE="${1:-hello}"
 ./tools/fetch-cosmocc.sh
 export COSMO="$(pwd)/toolchain/cosmocc-4.0.2"
-export RUSTFLAGS="--cfg cosmo"
-cargo +nightly build --release --example "$EXAMPLE" \
-  -Z build-std=std,panic_abort \
+# strip=none: cosmocc's linker needs the ELF symbol table to build the APE.
+export RUSTFLAGS="--cfg cosmo -C strip=none"
+cargo +nightly-2026-11-13 build --release --example "$EXAMPLE" \
+  --features window,x11,wayland,win32,macos \
+  -Z build-std=std,panic_abort -Z json-target-spec \
   --target targets/x86_64-unknown-linux-cosmo.json
-echo "APE candidate under target/x86_64-unknown-linux-cosmo/release/examples/"
+DBG="target/x86_64-unknown-linux-cosmo/release/examples/$EXAMPLE.com.dbg"
+OUT="target/$EXAMPLE.com"
+"$COSMO/bin/apelink" -o "$OUT" -l "$COSMO/bin/ape-x86_64.elf" "$DBG"
+echo "APE: $OUT ($(wc -c < "$OUT") bytes)"

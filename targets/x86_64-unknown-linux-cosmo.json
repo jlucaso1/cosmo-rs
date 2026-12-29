@@ -15,7 +15,6 @@
   "crt-static-default": true,
   "crt-static-respected": true,
   "linker-is-gnu": true,
-  "allows-weak-linkage": true,
   "has-rpath": false,
   "has-thread-local": false,
   "trap-unreachable": true,
