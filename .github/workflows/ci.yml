@@ -14,11 +14,22 @@ concurrency:
 
 jobs:
   check:
-    name: fmt, clippy, test, doc
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }} fmt, clippy, test, doc, run
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            expect_os: Linux
+          - os: macos-latest
+            expect_os: MacOs
+          - os: windows-latest
+            expect_os: Windows
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned nightly
+        shell: bash
         run: |
           rustup toolchain install nightly-2026-11-13 --component rustfmt,clippy,rust-src
           rustup default nightly-2026-11-13
@@ -26,5 +37,70 @@ jobs:
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --all-features
       - run: cargo test --no-default-features
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
-      - run: cargo run --example hello --features window,x11,wayland,win32
+      - name: Doc
+        shell: bash
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
+      - name: Run hello natively, assert OS detection
+        shell: bash
+        env:
+          COSMO_EXPECT_OS: ${{ matrix.expect_os }}
+        run: cargo run --example hello --features window,x11,wayland,win32,macos
+      - name: Run hello opening a real window (macOS/Windows runners have a desktop)
+        if: matrix.os != 'ubuntu-latest'
+        shell: bash
+        env:
+          COSMO_EXPECT_OS: ${{ matrix.expect_os }}
+          COSMO_OPEN_WINDOW: "1"
+        run: cargo run --example hello --features window,x11,wayland,win32,macos
+      - name: Run hello opening a real X11 window under Xvfb
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          COSMO_EXPECT_OS: Linux
+          COSMO_OPEN_WINDOW: "1"
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
+          xvfb-run -a cargo run --example hello --features window,x11,wayland,win32,macos
+          xvfb-run -a cargo test --all-features opens_and_presents
+
+  ape:
+    name: APE build, run on Linux and under Wine
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned nightly
+        run: |
+          rustup toolchain install nightly-2026-11-13 --component rust-src
+          rustup default nightly-2026-11-13
+      - name: Cache cosmocc
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/cosmo-rs
+          key: cosmocc-4.0.2
+      - name: Build APE with cargo-cosmo (the consumer route)
+        run: |
+          cargo install --path crates/cargo-cosmo
+          cargo cosmo init
+          cargo cosmo build --example hello --features window,x11,wayland,win32,macos
+          cp target/cosmo/hello.com target/hello.com
+      - name: Run APE via sh on Linux, assert OS detection
+        env:
+          COSMO_EXPECT_OS: Linux
+        run: sh target/hello.com
+      - name: Run APE opening an X11 window under Xvfb
+        env:
+          COSMO_EXPECT_OS: Linux
+          COSMO_OPEN_WINDOW: "1"
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
+          xvfb-run -a sh target/hello.com
+      - name: Run APE under Wine (Windows PE path), assert OS detection
+        env:
+          COSMO_EXPECT_OS: Windows
+          WINEDEBUG: -all
+        run: |
+          sudo apt-get install -y -qq wine64
+          wine64 target/hello.com
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hello-ape
+          path: target/hello.com
