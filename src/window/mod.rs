@@ -162,8 +162,10 @@ pub fn open(options: WindowOptions<'_>) -> Result<Box<dyn Window>, Error> {
         }
         Os::Linux | Os::FreeBsd | Os::OpenBsd | Os::NetBsd => {
             #[cfg(feature = "wayland")]
-            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                return wayland::open(options).map(|w| Box::new(w) as Box<dyn Window>);
+            {
+                if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                    return wayland::open(options).map(|w| Box::new(w) as Box<dyn Window>);
+                }
             }
             #[cfg(feature = "x11")]
             {
