@@ -1,0 +1,33 @@
+[package]
+name = "cosmo-rs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Rust abstraction over Cosmopolitan Libc: one APE binary, GUI included, no SDL or Qt"
+repository = "https://github.com/jlucaso1/cosmo-rs"
+publish = false
+
+[lib]
+name = "cosmo"
+path = "src/lib.rs"
+
+[features]
+default = ["std"]
+std = []
+# Window/input/software present. Backends are picked at runtime inside an APE;
+# on a native build only the host backend is compiled.
+window = []
+x11 = ["window"]
+wayland = ["window"]
+win32 = ["window"]
+
+[dependencies]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(cosmo)'] }
