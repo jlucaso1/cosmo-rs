@@ -100,8 +100,8 @@ jobs:
           WINEDEBUG: -all
           WINEDLLOVERRIDES: mscoree,mshtml=
         run: |
-          sudo apt-get install -y -qq --no-install-recommends wine64
-          timeout 120 wine64 target/hello.com
+          sudo apt-get install -y -qq --no-install-recommends wine64 xvfb
+          timeout 120 xvfb-run -a wine64 target/hello.com
       - uses: actions/upload-artifact@v4
         with:
           name: hello-ape
