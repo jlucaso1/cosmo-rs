@@ -442,11 +442,12 @@ mod imp {
             let events: Vec<Event> = QUEUE.with(|q| core::mem::take(&mut *q.borrow_mut()));
             let mut delivered = 0;
             for ev in events {
-                if let Event::Resize { width, height } = ev {
-                    if width > 0 && height > 0 {
-                        self.width = width;
-                        self.height = height;
-                    }
+                if let Event::Resize { width, height } = ev
+                    && width > 0
+                    && height > 0
+                {
+                    self.width = width;
+                    self.height = height;
                 }
                 sink(ev);
                 delivered += 1;
