@@ -1,0 +1,23 @@
+[package]
+name = "cargo-cosmo"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "cargo subcommand that builds Rust crates as Cosmopolitan APE binaries"
+publish = false
+
+[dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(cosmo)'] }
+
+# cargo-binstall: precompiled binaries from GitHub Releases, so consumers
+# skip compiling the tool. Archives are produced by .github/workflows/release.yml
+# on version tags and contain the single `cargo-cosmo` binary at the root.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.'cfg(windows)']
+pkg-fmt = "zip"
