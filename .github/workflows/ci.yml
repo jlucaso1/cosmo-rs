@@ -94,12 +94,14 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
           xvfb-run -a sh target/hello.com
       - name: Run APE under Wine (Windows PE path), assert OS detection
+        timeout-minutes: 10
         env:
           COSMO_EXPECT_OS: Windows
           WINEDEBUG: -all
+          WINEDLLOVERRIDES: mscoree,mshtml=
         run: |
-          sudo apt-get install -y -qq wine64
-          wine64 target/hello.com
+          sudo apt-get install -y -qq --no-install-recommends wine64
+          timeout 120 wine64 target/hello.com
       - uses: actions/upload-artifact@v4
         with:
           name: hello-ape
