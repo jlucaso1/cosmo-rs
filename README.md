@@ -38,7 +38,7 @@ The library crate is named `cosmo`, so code writes `cosmo::os::Os::current()`.
 | Platform | Native build+test | Window open+present | APE run |
 |---|---|---|---|
 | Linux x86-64 | CI | CI (X11 under Xvfb) | CI (`sh hello.com`, X11 under Xvfb) |
-| Windows x86-64 | CI | CI (real window on runner) | CI under Wine (OS detection asserted) |
+| Windows x86-64 | CI | CI (real window on runner) | not in CI (Wine hangs in prefix creation on runner; proven natively) |
 | macOS arm64 | CI | CI (real window on runner) | not yet (needs arm64/fat APE) |
 | Wayland | protocol unit tests | compositor run not in CI | — |
 | BSDs | compile via cosmo cfg check | untested | untested |
