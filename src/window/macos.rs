@@ -170,6 +170,10 @@ mod imp {
         get_class: unsafe extern "C" fn(*const u8) -> Class,
         sel: unsafe extern "C" fn(*const u8) -> Sel,
         msg_send: *mut c_void,
+        #[cfg(target_arch = "x86_64")]
+        msg_stret: *mut c_void,
+        pool_push: unsafe extern "C" fn() -> Id,
+        pool_pop: unsafe extern "C" fn(Id),
     }
 
     #[cfg(target_os = "macos")]
@@ -179,6 +183,10 @@ mod imp {
             fn objc_getClass(name: *const u8) -> Class;
             fn sel_registerName(name: *const u8) -> Sel;
             fn objc_msgSend();
+            #[cfg(target_arch = "x86_64")]
+            fn objc_msgSend_stret();
+            fn objc_autoreleasePoolPush() -> Id;
+            fn objc_autoreleasePoolPop(pool: Id);
         }
         // Force AppKit to load so its classes register.
         #[link(name = "AppKit", kind = "framework")]
@@ -190,6 +198,10 @@ mod imp {
             get_class: objc_getClass,
             sel: sel_registerName,
             msg_send: objc_msgSend as *mut c_void,
+            #[cfg(target_arch = "x86_64")]
+            msg_stret: objc_msgSend_stret as *mut c_void,
+            pool_push: objc_autoreleasePoolPush,
+            pool_pop: objc_autoreleasePoolPop,
         })
     }
 
@@ -208,15 +220,49 @@ mod imp {
             if get_class.is_null() || sel.is_null() || msg_send.is_null() {
                 return None;
             }
+            let push = crate::sys::dlsym(objc, c"objc_autoreleasePoolPush");
+            let pop = crate::sys::dlsym(objc, c"objc_autoreleasePoolPop");
+            if push.is_null() || pop.is_null() {
+                return None;
+            }
+            #[cfg(target_arch = "x86_64")]
+            let msg_stret = crate::sys::dlsym(objc, c"objc_msgSend_stret");
+            #[cfg(target_arch = "x86_64")]
+            if msg_stret.is_null() {
+                return None;
+            }
             Some(Runtime {
                 get_class: core::mem::transmute_copy(&get_class),
                 sel: core::mem::transmute_copy(&sel),
                 msg_send,
+                #[cfg(target_arch = "x86_64")]
+                msg_stret,
+                pool_push: core::mem::transmute_copy(&push),
+                pool_pop: core::mem::transmute_copy(&pop),
             })
         }
     }
 
+    struct Pool {
+        token: Id,
+        pop: unsafe extern "C" fn(Id),
+    }
+    impl Drop for Pool {
+        fn drop(&mut self) {
+            unsafe { (self.pop)(self.token) }
+        }
+    }
+
     impl Runtime {
+        fn pool(&self) -> Pool {
+            Pool {
+                token: unsafe { (self.pool_push)() },
+                pop: self.pool_pop,
+            }
+        }
+        fn msg_void(&self, recv: Id, sel: &core::ffi::CStr) {
+            unsafe { self.send::<unsafe extern "C" fn(Id, Sel)>()(recv, self.sel(sel)) }
+        }
         fn class(&self, name: &core::ffi::CStr) -> Class {
             // SAFETY: name is NUL-terminated; unknown class returns null.
             unsafe { (self.get_class)(name.as_ptr().cast()) }
@@ -271,11 +317,18 @@ mod imp {
         }
     }
 
+    struct Bitmap {
+        size: (u32, u32),
+        rep: Id,
+    }
+
     pub struct MacosWindow {
         rt: Runtime,
         app: Id,
         window: Id,
         image_view: Id,
+        mode: Id,
+        bitmap: Option<Bitmap>,
         width: u32,
         height: u32,
         close_sent: bool,
@@ -283,6 +336,7 @@ mod imp {
 
     pub fn open(options: WindowOptions<'_>) -> Result<MacosWindow, Error> {
         let rt = load_runtime().ok_or(Error::Unsupported)?;
+        let _pool = rt.pool();
         let (w, h) = (options.width.max(1), options.height.max(1));
         // SAFETY: every send below matches the AppKit method signature;
         // objects are retained by the app/window hierarchy.
@@ -292,8 +346,9 @@ mod imp {
                 return Err(Error::ConnectFailed);
             }
             let app = rt.msg_id(app_cls, c"sharedApplication");
-            rt.msg_void_i64(app, c"setActivationPolicy:", 0); // Regular
-            rt.msg_id(app, c"finishLaunching");
+            type Policy = unsafe extern "C" fn(Id, Sel, i64) -> i8;
+            rt.send::<Policy>()(app, rt.sel(c"setActivationPolicy:"), 0);
+            rt.msg_void(app, c"finishLaunching");
 
             let rect = Rect {
                 origin: Point { x: 0.0, y: 0.0 },
@@ -318,20 +373,29 @@ mod imp {
             }
             type SetBool = unsafe extern "C" fn(Id, Sel, i8);
             rt.send::<SetBool>()(window, rt.sel(c"setReleasedWhenClosed:"), 0);
-            rt.msg_void_id(window, c"setTitle:", rt.nsstring(options.title));
-            rt.msg_void_i64(window, c"setAcceptsMouseMovedEvents:", 1);
+            let title = rt.nsstring(options.title);
+            rt.msg_void_id(window, c"setTitle:", title);
+            rt.msg_void(title, c"release");
+            rt.send::<SetBool>()(window, rt.sel(c"setAcceptsMouseMovedEvents:"), 1);
 
             let view_cls = rt.class(c"NSImageView");
             let view = rt.msg_id(view_cls, c"alloc");
             type InitView = unsafe extern "C" fn(Id, Sel, Rect) -> Id;
             let view = rt.send::<InitView>()(view, rt.sel(c"initWithFrame:"), rect);
+            if view.is_null() {
+                rt.msg_void(window, c"release");
+                return Err(Error::ConnectFailed);
+            }
             rt.msg_void_id(window, c"setContentView:", view);
+            rt.msg_void(view, c"release");
+            rt.msg_void(window, c"center");
             rt.msg_void_id(window, c"orderFront:", core::ptr::null_mut());
-            rt.msg_id(window, c"makeKeyWindow");
-            type SetBool2 = unsafe extern "C" fn(Id, Sel, i8);
-            rt.send::<SetBool2>()(app, rt.sel(c"activateIgnoringOtherApps:"), 1);
+            rt.msg_void(window, c"makeKeyWindow");
+            rt.send::<SetBool>()(app, rt.sel(c"activateIgnoringOtherApps:"), 1);
 
             Ok(MacosWindow {
+                mode: rt.nsstring("kCFRunLoopDefaultMode"),
+                bitmap: None,
                 rt,
                 app,
                 window,
@@ -343,18 +407,8 @@ mod imp {
         }
     }
 
-    impl Window for MacosWindow {
-        fn size(&self) -> (u32, u32) {
-            (self.width, self.height)
-        }
-
-        fn present(&mut self, frame: &Framebuffer<'_>) -> Result<(), Error> {
-            let (w, h) = (self.width.min(frame.width), self.height.min(frame.height));
-            if w == 0 || h == 0 {
-                return Ok(());
-            }
-            // SAFETY: sends match AppKit signatures; the rep owns its
-            // bitmap buffer, which we fill before handing it to the view.
+    impl MacosWindow {
+        fn create_bitmap(&mut self, w: u32, h: u32) -> Result<Id, Error> {
             unsafe {
                 let rep_cls = self.rt.class(c"NSBitmapImageRep");
                 let rep = self.rt.msg_id(rep_cls, c"alloc");
@@ -369,13 +423,15 @@ mod imp {
                     i8,
                     i8,
                     Id,
+                    usize,
                     i64,
                     i64,
                 ) -> Id;
+                let space = self.rt.nsstring("NSDeviceRGBColorSpace");
                 let rep = self.rt.send::<InitRep>()(
                     rep,
                     self.rt.sel(
-                        c"initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:",
+                        c"initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:",
                     ),
                     core::ptr::null_mut(),
                     w as i64,
@@ -384,29 +440,14 @@ mod imp {
                     4,
                     1,
                     0,
-                    self.rt.nsstring("NSDeviceRGBColorSpace"),
-                    (w * 4) as i64,
+                    space,
+                    1 | (1<<9), // AlphaFirst | ThirtyTwoBitLittleEndian
+                    i64::from(w)*4,
                     32,
                 );
+                self.rt.msg_void(space, c"release");
                 if rep.is_null() {
                     return Err(Error::Closed);
-                }
-                type BitmapData = unsafe extern "C" fn(Id, Sel) -> *mut u8;
-                let data = self.rt.send::<BitmapData>()(rep, self.rt.sel(c"bitmapData"));
-                if data.is_null() {
-                    return Err(Error::Closed);
-                }
-                let dst = std::slice::from_raw_parts_mut(data, (w * h * 4) as usize);
-                for y in 0..h as usize {
-                    let src = y * frame.stride as usize;
-                    for x in 0..w as usize {
-                        let px = frame.pixels.get(src + x).copied().unwrap_or(0);
-                        let o = (y * w as usize + x) * 4;
-                        dst[o] = (px >> 16) as u8; // R
-                        dst[o + 1] = (px >> 8) as u8; // G
-                        dst[o + 2] = px as u8; // B
-                        dst[o + 3] = (px >> 24) as u8; // A
-                    }
                 }
                 let img_cls = self.rt.class(c"NSImage");
                 let image = self.rt.msg_id(img_cls, c"alloc");
@@ -419,13 +460,84 @@ mod imp {
                         height: h as f64,
                     },
                 );
+                if image.is_null() {
+                    self.rt.msg_void(rep, c"release");
+                    return Err(Error::Closed);
+                }
+                self.rt.msg_void_i64(image, c"setCacheMode:", 3); // NSImageCacheNever
                 self.rt.msg_void_id(image, c"addRepresentation:", rep);
                 self.rt.msg_void_id(self.image_view, c"setImage:", image);
+                self.rt.msg_void(image, c"release");
+                if let Some(old) = self.bitmap.replace(Bitmap { size: (w, h), rep }) {
+                    self.rt.msg_void(old.rep, c"release");
+                }
+                Ok(rep)
+            }
+        }
+    }
+
+    impl Drop for MacosWindow {
+        fn drop(&mut self) {
+            let _pool = self.rt.pool();
+            if let Some(bitmap) = self.bitmap.take() {
+                self.rt.msg_void(bitmap.rep, c"release");
+            }
+            self.rt.msg_void(self.mode, c"release");
+            self.rt.msg_void(self.window, c"close");
+            self.rt.msg_void(self.window, c"release");
+        }
+    }
+
+    impl Window for MacosWindow {
+        fn size(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        fn present(&mut self, frame: &Framebuffer<'_>) -> Result<(), Error> {
+            let (w, h) = (self.width.min(frame.width), self.height.min(frame.height));
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            let _pool = self.rt.pool();
+            let rep = match &self.bitmap {
+                Some(bitmap) if bitmap.size == (w, h) => bitmap.rep,
+                _ => self.create_bitmap(w, h)?,
+            };
+            let len = (w as usize)
+                .checked_mul(h as usize)
+                .filter(|&n| n <= isize::MAX as usize / 4)
+                .ok_or(Error::ConnectFailed)?;
+            // The window retains the representation across redraws. Copy
+            // before invalidating the view, on the owning AppKit thread.
+            unsafe {
+                type Data = unsafe extern "C" fn(Id, Sel) -> *mut u32;
+                let ptr = self.rt.send::<Data>()(rep, self.rt.sel(c"bitmapData"));
+                if ptr.is_null() || !ptr.is_aligned() {
+                    return Err(Error::Closed);
+                }
+                let dst = std::slice::from_raw_parts_mut(ptr, len);
+                let stride = frame.stride as usize;
+                if stride < w as usize {
+                    return Err(Error::ConnectFailed);
+                }
+                for (y, row) in dst.chunks_exact_mut(w as usize).enumerate() {
+                    let start = y * stride;
+                    row.copy_from_slice(
+                        frame
+                            .pixels
+                            .get(start..start + w as usize)
+                            .ok_or(Error::ConnectFailed)?,
+                    );
+                }
+                type SetBool = unsafe extern "C" fn(Id, Sel, i8);
+                self.rt.send::<SetBool>()(self.image_view, self.rt.sel(c"setNeedsDisplay:"), 1);
+                self.rt.msg_void(self.image_view, c"displayIfNeeded");
             }
             Ok(())
         }
 
         fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
+            let _pool = self.rt.pool();
             let mut delivered = 0;
             // Close button: window hides itself (releasedWhenClosed = NO).
             if !self.close_sent && !self.rt.msg_bool(self.window, c"isVisible") {
@@ -435,10 +547,12 @@ mod imp {
             }
             // Resize: compare content size with what we last reported.
             type FrameFn = unsafe extern "C" fn(Id, Sel) -> Rect;
-            // SAFETY: frame returns NSRect by value (stret on x86_64 is
-            // handled by objc_msgSend's ABI for this signature).
-            let frame =
-                unsafe { self.rt.send::<FrameFn>()(self.image_view, self.rt.sel(c"frame")) };
+            // NSRect uses the hidden structure return pointer on x86-64.
+            #[cfg(target_arch = "x86_64")]
+            let frame_fn: FrameFn = unsafe { core::mem::transmute(self.rt.msg_stret) };
+            #[cfg(not(target_arch = "x86_64"))]
+            let frame_fn: FrameFn = unsafe { self.rt.send() };
+            let frame = unsafe { frame_fn(self.image_view, self.rt.sel(c"frame")) };
             let (w, h) = (frame.size.width as u32, frame.size.height as u32);
             if w > 0 && h > 0 && (w != self.width || h != self.height) {
                 self.width = w;
@@ -452,10 +566,6 @@ mod imp {
             loop {
                 // nextEventMatchingMask:untilDate:inMode:dequeue:
                 type NextEvent = unsafe extern "C" fn(Id, Sel, u64, Id, Id, i8) -> Id;
-                // SAFETY: mask = NSEventMaskAny, nil date = no wait,
-                // mode = NSDefaultRunLoopMode string constant value is
-                // obtained from the runtime below via nsstring equality
-                // workaround: AppKit compares modes by string equality.
                 let event = unsafe {
                     self.rt.send::<NextEvent>()(
                         self.app,
@@ -463,7 +573,7 @@ mod imp {
                             .sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),
                         u64::MAX,
                         core::ptr::null_mut(),
-                        self.rt.nsstring("kCFRunLoopDefaultMode"),
+                        self.mode,
                         1,
                     )
                 };

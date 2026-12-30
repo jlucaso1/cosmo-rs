@@ -340,39 +340,50 @@ mod imp {
             if w == 0 || h == 0 {
                 return Ok(());
             }
+            let stride = frame.stride as usize;
+            let end = (h as usize - 1)
+                .checked_mul(stride)
+                .and_then(|o| o.checked_add(w as usize));
+            if stride < w as usize || end.is_none_or(|n| n > frame.pixels.len()) {
+                return Err(Error::ConnectFailed);
+            }
             // Rows per request so header + data fits the server limit.
             let row_bytes = w as usize * 4;
             let rows = ((self.max_request_bytes.saturating_sub(24)) / row_bytes).max(1);
             let mut y = 0u32;
             while y < h {
                 let chunk = rows.min((h - y) as usize) as u32;
-                let mut data = Vec::with_capacity(row_bytes * chunk as usize);
-                for row in y..y + chunk {
-                    let start = row as usize * frame.stride as usize;
-                    for x in 0..w as usize {
-                        let px = frame.pixels.get(start + x).copied().unwrap_or(0);
-                        // 0xAARRGGBB -> BGRA byte order for the usual
-                        // little-endian TrueColor visual.
-                        data.extend_from_slice(&[
-                            px as u8,
-                            (px >> 8) as u8,
-                            (px >> 16) as u8,
-                            (px >> 24) as u8,
-                        ]);
-                    }
-                }
+                let data_len = row_bytes * chunk as usize;
                 let mut header = put_image_header(
                     self.window,
                     self.gc,
                     w as u16,
                     chunk as u16,
                     self.depth,
-                    data.len(),
+                    data_len,
                 );
                 header[16..18].copy_from_slice(&0i16.to_le_bytes());
                 header[18..20].copy_from_slice(&(y as i16).to_le_bytes());
                 self.stream.write_all(&header).map_err(|_| Error::Closed)?;
-                self.stream.write_all(&data).map_err(|_| Error::Closed)?;
+                let first = y as usize * stride;
+                let count = if stride == w as usize {
+                    chunk as usize
+                } else {
+                    1
+                };
+                for i in (0..chunk as usize).step_by(count) {
+                    let start = first + i * stride;
+                    let pixels = &frame.pixels[start..start + count * w as usize];
+                    // X11 setup requests little-endian ZPixmap. On our
+                    // little-endian targets ARGB words are BGRA in memory.
+                    let data = unsafe {
+                        std::slice::from_raw_parts(
+                            pixels.as_ptr().cast::<u8>(),
+                            std::mem::size_of_val(pixels),
+                        )
+                    };
+                    self.stream.write_all(data).map_err(|_| Error::Closed)?;
+                }
                 y += chunk;
             }
             Ok(())

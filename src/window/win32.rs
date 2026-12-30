@@ -529,11 +529,22 @@ mod imp {
                     (self.api.dispatch_message)(&m);
                 }
             }
-            let events = QUEUES
-                .with_borrow_mut(|queues| queues.get_mut(&self.hwnd).map(core::mem::take))
+            let mut events = QUEUES
+                .with_borrow_mut(|queues| {
+                    queues.get_mut(&self.hwnd).map(|q| {
+                        if q.is_empty() {
+                            Vec::new()
+                        } else {
+                            core::mem::take(q)
+                        }
+                    })
+                })
                 .ok_or(Error::Closed)?;
-            let mut delivered = 0;
-            for ev in events {
+            let delivered = events.len();
+            if delivered == 0 {
+                return Ok(0);
+            }
+            for ev in events.drain(..) {
                 if let Event::Resize { width, height } = ev
                     && width > 0
                     && height > 0
@@ -542,8 +553,17 @@ mod imp {
                     self.height = height;
                 }
                 sink(ev);
-                delivered += 1;
             }
+            // A sink may synchronously dispatch more messages. Recycle the
+            // allocation only when no new events arrived during delivery.
+            QUEUES.with_borrow_mut(|queues| {
+                if let Some(queue) = queues.get_mut(&self.hwnd)
+                    && queue.is_empty()
+                    && queue.capacity() < events.capacity()
+                {
+                    *queue = events;
+                }
+            });
             Ok(delivered)
         }
     }
