@@ -56,6 +56,17 @@ uses the compositor's preferred scale for both the viewport and pointer
 coordinates. If the compositor declines server decorations and X11 is
 available, the default window uses X11 for managed borders and controls.
 
+## Frame storage and idle windows
+
+Use `Window::draw` to repaint an entire CPU frame. Pass an initially empty
+`Vec<u32>` as reusable scratch space. On Wayland the callback writes into
+a released shared buffer. Its previous contents are unspecified. Keep
+`Window::present` when the application already owns the finished pixels.
+
+After a pause or when `suspended()` is true, use `wait()` before polling
+again. A wakeup can require repainting even without input. Wayland
+suspension depends on xdg-shell version 6 and compositor support.
+
 ## Vulkan in an APE
 
 Enable `vulkan` and call `cosmo::window::vulkan::open`. Keep the returned

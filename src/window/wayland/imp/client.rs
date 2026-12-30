@@ -38,11 +38,13 @@ const fn method(name: &'static CStr, signature: &'static CStr) -> Method {
 }
 
 macro_rules! interface {
-    ($id:ident, $name:literal, [$(($method:literal,$args:literal)),*], [$(($event:literal,$params:literal)),*]) => {
+    (@version) => {1};
+    (@version $v:literal) => {$v};
+    ($id:ident, $name:literal, $($v:literal,)? [$(($method:literal,$args:literal)),*], [$(($event:literal,$params:literal)),*]) => {
         static $id:Interface = {
             const REQUESTS:&[Method] = &[$(method($method,$args)),*];
             const EVENTS:&[Method] = &[$(method($event,$params)),*];
-            Interface {name:$name.as_ptr(), version:1,request_count:REQUESTS.len() as i32,
+            Interface {name:$name.as_ptr(), version:interface!(@version $($v)?),request_count:REQUESTS.len() as i32,
                 requests:REQUESTS.as_ptr(),event_count:EVENTS.len() as i32,events:EVENTS.as_ptr()}
         };
     };
@@ -51,6 +53,7 @@ macro_rules! interface {
 interface!(
     BASE,
     c"xdg_wm_base",
+    6,
     [
         (c"destroy", c""),
         (c"create_positioner", c"n"),
@@ -62,6 +65,7 @@ interface!(
 interface!(
     XDG,
     c"xdg_surface",
+    6,
     [
         (c"destroy", c""),
         (c"get_toplevel", c"n"),
@@ -74,12 +78,18 @@ interface!(
 interface!(
     TOP,
     c"xdg_toplevel",
+    6,
     [
         (c"destroy", c""),
         (c"set_parent", c"?o"),
         (c"set_title", c"s")
     ],
-    [(c"configure", c"iia"), (c"close", c"")]
+    [
+        (c"configure", c"iia"),
+        (c"close", c""),
+        (c"configure_bounds", c"4ii"),
+        (c"wm_capabilities", c"5a")
+    ]
 );
 interface!(
     DECOR,
@@ -137,9 +147,17 @@ interface!(
 type Callback = unsafe extern "C" fn(*const Listener, Ptr, u32, *const Method, *const Arg) -> i32;
 
 #[repr(C)]
+struct Array {
+    size: usize,
+    alloc: usize,
+    data: *const u8,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 union Arg {
     word: u32,
+    array: *const Array,
     object: Ptr,
     string: *const c_char,
 }
@@ -179,6 +197,29 @@ unsafe extern "C" fn receive(
                 // This connection owns one surface. Output objects and
                 // keyboard key arrays are not part of the input contract.
                 b'o' => words.push(SURFACE),
+                b'a' if listener.id == TOPLEVEL && opcode == 0 => {
+                    let Some(array) = arg.array.as_ref() else {
+                        return -1;
+                    };
+                    if !array.size.is_multiple_of(4) || array.size > u16::MAX as usize {
+                        return -1;
+                    }
+                    words.push(array.size as u32);
+                    if array.size > 0 {
+                        if array.data.is_null() {
+                            return -1;
+                        }
+                        let bytes = std::slice::from_raw_parts(array.data, array.size);
+                        words.extend(
+                            bytes
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .copied()
+                                .map(u32::from_ne_bytes),
+                        );
+                    }
+                }
                 b'a' => words.push(0),
                 b'h' => {
                     use std::os::fd::{FromRawFd, OwnedFd};
@@ -198,6 +239,7 @@ unsafe extern "C" fn receive(
 
 struct Proxy {
     ptr: Ptr,
+    version: u32,
     interface: *const Interface,
     listener: Box<Listener>,
 }
@@ -314,7 +356,11 @@ impl Client {
         let mut args = [Arg { object: null_mut() }; 4];
         let mut child: *const Interface = null();
         let mut new_id = 0;
-        let mut version = 1;
+        let mut version = if matches!(id, WM_BASE | XDG_SURFACE) {
+            self.proxy(id)?.version
+        } else {
+            1
+        };
         let mut string = Vec::new();
         if id == REGISTRY {
             let (name, used) = decode_string(words, 1).ok_or(Error::Closed)?;
@@ -387,6 +433,7 @@ impl Client {
             let status = unsafe { (self.listen)(ptr, receive, &*listener, null_mut()) };
             self.proxies.push(Proxy {
                 ptr,
+                version,
                 interface: child,
                 listener,
             });

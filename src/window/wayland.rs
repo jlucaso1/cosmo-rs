@@ -241,6 +241,26 @@ mod imp {
         }
     }
 
+    #[derive(Default)]
+    struct Configure {
+        size: Option<(u32, u32)>,
+        suspended: bool,
+    }
+    impl Configure {
+        fn parse(args: &[u32]) -> Result<Self, Error> {
+            let [w, h, len, states @ ..] = args else {
+                return Err(Error::Closed);
+            };
+            if *len as usize != std::mem::size_of_val(states) {
+                return Err(Error::Closed);
+            }
+            Ok(Self {
+                size: (*w > 0 && *h > 0).then_some((*w, *h)),
+                suspended: states.contains(&9),
+            })
+        }
+    }
+
     pub struct WaylandWindow {
         stream: Transport,
         ids: Ids,
@@ -250,7 +270,8 @@ mod imp {
         events: Vec<Event>,
         buffers: Vec<Buffer>,
         logical_size: Option<(u32, u32)>,
-        pending_size: Option<(u32, u32)>,
+        pending: Option<Configure>,
+        suspended: bool,
         scale: Option<Scale>,
         seat: Option<Seat>,
         cursor_manager: Option<u32>,
@@ -481,13 +502,15 @@ mod imp {
                     }
                 }
                 (WM_BASE, 0, [serial]) => self.request(WM_BASE, 3, &[*serial])?,
-                (TOPLEVEL, 0, [w, h, ..]) => {
-                    self.pending_size = (*w > 0 && *h > 0).then_some((*w, *h));
-                }
+                (TOPLEVEL, 0, args) => self.pending = Some(Configure::parse(args)?),
                 (TOPLEVEL, 1, _) => self.events.push(Event::Close),
                 (XDG_SURFACE, 0, [serial]) => {
                     self.request(XDG_SURFACE, 4, &[*serial])?;
-                    if let Some((w, h)) = self.pending_size.take() {
+                    let pending = self.pending.take();
+                    if let Some(config) = &pending {
+                        self.suspended = config.suspended;
+                    }
+                    if let Some((w, h)) = pending.and_then(|config| config.size) {
                         self.resize(w, h)?;
                     } else if self.logical_size.is_none() {
                         let units = self.scale.map_or(120, |s| s.units);
@@ -543,10 +566,10 @@ mod imp {
             Ok(())
         }
 
-        fn read_batch(&mut self) -> Result<bool, Error> {
+        fn read_batch(&mut self, _wait: bool) -> Result<bool, Error> {
             #[cfg(all(cosmo, feature = "vulkan"))]
             if let Transport::Host(client) = &self.stream {
-                let messages = client.read(self.logical_size.is_none())?;
+                let messages = client.read(_wait)?;
                 let received = !messages.is_empty();
                 for msg in messages {
                     self.dispatch(msg)?;
@@ -671,7 +694,8 @@ mod imp {
             events: Vec::new(),
             buffers: Vec::new(),
             logical_size: None,
-            pending_size: None,
+            pending: None,
+            suspended: false,
             scale: None,
             seat: None,
             cursor_manager: None,
@@ -734,6 +758,11 @@ mod imp {
             if offered < version {
                 return Err(Error::Unsupported);
             }
+            let version = if id == WM_BASE {
+                offered.min(6)
+            } else {
+                version
+            };
             win.bind(name, iface, version, id)?;
         }
         win.request(COMPOSITOR, 0, &[SURFACE])?;
@@ -768,7 +797,7 @@ mod imp {
         // until the compositor's matching xdg_surface.configure is acked.
         win.request(SURFACE, 6, &[])?;
         while win.logical_size.is_none() {
-            win.read_batch()?;
+            win.read_batch(true)?;
         }
         Ok(win)
     }
@@ -793,8 +822,11 @@ mod imp {
                     self.buffers.push(buffer);
                     break self.buffers.len() - 1;
                 } else {
-                    self.read_batch()?;
-                    if self.size() != (w, h) || self.events.contains(&Event::Close) {
+                    self.read_batch(true)?;
+                    if self.suspended
+                        || self.size() != (w, h)
+                        || self.events.contains(&Event::Close)
+                    {
                         return Ok(());
                     }
                 }
@@ -854,11 +886,24 @@ mod imp {
             })
         }
 
+        fn suspended(&self) -> bool {
+            self.suspended
+        }
+
+        fn wait(&mut self) -> Result<(), Error> {
+            let suspended = self.suspended;
+            // Buffer releases and ping replies alone do not require repaint.
+            while self.events.is_empty() && self.suspended == suspended {
+                self.read_batch(true)?;
+            }
+            Ok(())
+        }
+
         fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
             match &mut self.stream {
                 Transport::Wire(stream) => {
                     stream.set_nonblocking(true).map_err(|_| Error::Closed)?;
-                    while self.read_batch()? {}
+                    while self.read_batch(false)? {}
                     self.stream
                         .wire()?
                         .set_nonblocking(false)
@@ -866,7 +911,7 @@ mod imp {
                 }
                 #[cfg(all(cosmo, feature = "vulkan"))]
                 Transport::Host(_) => {
-                    self.read_batch()?;
+                    self.read_batch(false)?;
                 }
             }
             let n = self.events.len();
@@ -879,6 +924,93 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn wire_window() -> (WaylandWindow, UnixStream) {
+            let (stream, server) = UnixStream::pair().unwrap();
+            server
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let window = WaylandWindow {
+                stream: Transport::Wire(stream),
+                ids: Ids::default(),
+                width: 4,
+                height: 3,
+                inbox: Vec::new(),
+                events: Vec::new(),
+                buffers: Vec::new(),
+                logical_size: Some((4, 3)),
+                pending: None,
+                suspended: false,
+                scale: None,
+                seat: None,
+                cursor_manager: None,
+                decoration: None,
+                decorated: false,
+            };
+            (window, server)
+        }
+
+        #[test]
+        fn wait_acknowledges_configure_and_preserves_the_resize() {
+            let (mut window, mut server) = wire_window();
+            server
+                .write_all(&encode(TOPLEVEL, 0, &[0, 0, 4, 9]))
+                .unwrap();
+            server.write_all(&encode(XDG_SURFACE, 0, &[2])).unwrap();
+            window.wait().unwrap();
+            assert!(window.suspended());
+            server
+                .write_all(&encode(TOPLEVEL, 0, &[20, 10, 0]))
+                .unwrap();
+            server.write_all(&encode(XDG_SURFACE, 0, &[3])).unwrap();
+            window.wait().unwrap();
+            assert!(!window.suspended());
+            let mut events = Vec::new();
+            window.poll(&mut |e| events.push(e)).unwrap();
+            assert_eq!(
+                events,
+                [Event::Resize {
+                    width: 20,
+                    height: 10
+                }]
+            );
+            let mut acks = [0u8; 24];
+            server.read_exact(&mut acks).unwrap();
+            assert_eq!(acks[..12], encode(XDG_SURFACE, 4, &[2]));
+            assert_eq!(acks[12..], encode(XDG_SURFACE, 4, &[3]));
+        }
+
+        #[test]
+        fn drawing_reuses_only_released_storage() {
+            let (mut window, mut server) = wire_window();
+            let mut scratch = Vec::new();
+            let mut addresses = Vec::new();
+            let mut draw = |mut frame: Framebuffer<'_>| {
+                addresses.push(frame.pixels.as_ptr());
+                frame.fill(0xff33_5566);
+            };
+            for _ in 0..3 {
+                window.draw(&mut scratch, &mut draw).unwrap();
+            }
+            let id = window.buffers[1].id;
+            server.write_all(&encode(id, 0, &[])).unwrap();
+            window.draw(&mut scratch, &mut draw).unwrap();
+            assert_eq!(scratch.capacity(), 0);
+            assert_ne!(addresses[0], addresses[1]);
+            assert_ne!(addresses[1], addresses[2]);
+            assert_eq!(addresses[1], addresses[3]);
+            assert!(window.buffers.iter().all(|b| b.busy));
+        }
+
+        #[test]
+        fn configure_tracks_suspension_and_validates_the_state_array() {
+            assert!(Configure::parse(&[960, 600, 8, 4, 9]).unwrap().suspended);
+            assert!(!Configure::parse(&[0, 0, 0]).unwrap().suspended);
+            assert!(Configure::parse(&[0, 0, 8, 9]).is_err());
+        }
 
         #[test]
         fn keyboard_codes_are_already_evdev() {

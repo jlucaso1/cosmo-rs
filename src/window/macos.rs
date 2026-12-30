@@ -511,6 +511,23 @@ mod imp {
         }
     }
 
+    impl MacosWindow {
+        fn next_event(&self, until: Id, dequeue: i8) -> Id {
+            type NextEvent = unsafe extern "C" fn(Id, Sel, u64, Id, Id, i8) -> Id;
+            unsafe {
+                self.rt.send::<NextEvent>()(
+                    self.app,
+                    self.rt
+                        .sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),
+                    u64::MAX,
+                    until,
+                    self.mode,
+                    dequeue,
+                )
+            }
+        }
+    }
+
     impl Window for MacosWindow {
         fn size(&self) -> (u32, u32) {
             (self.width, self.height)
@@ -559,47 +576,22 @@ mod imp {
             Ok(())
         }
 
+        fn suspended(&self) -> bool {
+            self.rt.msg_bool(self.window, c"isMiniaturized")
+        }
+
+        fn wait(&mut self) -> Result<(), Error> {
+            let _pool = self.rt.pool();
+            let date = self.rt.msg_id(self.rt.class(c"NSDate"), c"distantFuture");
+            self.next_event(date, 0);
+            Ok(())
+        }
+
         fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
             let _pool = self.rt.pool();
             let mut delivered = 0;
-            // Close button: window hides itself (releasedWhenClosed = NO).
-            if !self.close_sent && !self.rt.msg_bool(self.window, c"isVisible") {
-                self.close_sent = true;
-                sink(Event::Close);
-                delivered += 1;
-            }
-            // Resize: compare content size with what we last reported.
-            type FrameFn = unsafe extern "C" fn(Id, Sel) -> Rect;
-            // NSRect uses the hidden structure return pointer on x86-64.
-            #[cfg(target_arch = "x86_64")]
-            let frame_fn: FrameFn = unsafe { core::mem::transmute(self.rt.msg_stret) };
-            #[cfg(not(target_arch = "x86_64"))]
-            let frame_fn: FrameFn = unsafe { self.rt.send() };
-            let frame = unsafe { frame_fn(self.image_view, self.rt.sel(c"frame")) };
-            let (w, h) = (frame.size.width as u32, frame.size.height as u32);
-            if w > 0 && h > 0 && (w != self.width || h != self.height) {
-                self.width = w;
-                self.height = h;
-                sink(Event::Resize {
-                    width: w,
-                    height: h,
-                });
-                delivered += 1;
-            }
             loop {
-                // nextEventMatchingMask:untilDate:inMode:dequeue:
-                type NextEvent = unsafe extern "C" fn(Id, Sel, u64, Id, Id, i8) -> Id;
-                let event = unsafe {
-                    self.rt.send::<NextEvent>()(
-                        self.app,
-                        self.rt
-                            .sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),
-                        u64::MAX,
-                        core::ptr::null_mut(),
-                        self.mode,
-                        1,
-                    )
-                };
+                let event = self.next_event(core::ptr::null_mut(), 1);
                 if event.is_null() {
                     break;
                 }
@@ -625,6 +617,31 @@ mod imp {
                     delivered += 1;
                 }
                 self.rt.msg_void_id(self.app, c"sendEvent:", event);
+            }
+            // Close button: window hides itself (releasedWhenClosed = NO).
+            if !self.close_sent && !self.suspended() && !self.rt.msg_bool(self.window, c"isVisible")
+            {
+                self.close_sent = true;
+                sink(Event::Close);
+                delivered += 1;
+            }
+            // Resize: compare content size with what we last reported.
+            type FrameFn = unsafe extern "C" fn(Id, Sel) -> Rect;
+            // NSRect uses the hidden structure return pointer on x86-64.
+            #[cfg(target_arch = "x86_64")]
+            let frame_fn: FrameFn = unsafe { core::mem::transmute(self.rt.msg_stret) };
+            #[cfg(not(target_arch = "x86_64"))]
+            let frame_fn: FrameFn = unsafe { self.rt.send() };
+            let frame = unsafe { frame_fn(self.image_view, self.rt.sel(c"frame")) };
+            let (w, h) = (frame.size.width as u32, frame.size.height as u32);
+            if w > 0 && h > 0 && (w != self.width || h != self.height) {
+                self.width = w;
+                self.height = h;
+                sink(Event::Resize {
+                    width: w,
+                    height: h,
+                });
+                delivered += 1;
             }
             Ok(delivered)
         }

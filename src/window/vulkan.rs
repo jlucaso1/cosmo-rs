@@ -228,11 +228,19 @@ impl Drop for Xcb {
 // A Window vtable would keep every CPU presenter and its dependencies
 // linked into an executable that only presents through Vulkan.
 trait Events {
+    fn wait(&mut self) -> Result<(), Error>;
+    fn suspended(&self) -> bool;
     fn size(&self) -> (u32, u32);
     fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error>;
 }
 
 impl<W: Window> Events for W {
+    fn wait(&mut self) -> Result<(), Error> {
+        Window::wait(self)
+    }
+    fn suspended(&self) -> bool {
+        Window::suspended(self)
+    }
     fn size(&self) -> (u32, u32) {
         Window::size(self)
     }
@@ -251,6 +259,12 @@ pub struct VulkanWindow {
 }
 
 impl VulkanWindow {
+    pub fn wait(&mut self) -> Result<(), Error> {
+        self.window.wait()
+    }
+    pub fn suspended(&self) -> bool {
+        self.window.suspended()
+    }
     pub fn size(&self) -> (u32, u32) {
         self.window.size()
     }

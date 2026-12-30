@@ -192,6 +192,17 @@ pub trait Window {
         })
     }
 
+    /// Block until the next poll can make progress, leaving events queued.
+    /// A wakeup may only require repainting, without an input event.
+    fn wait(&mut self) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+
+    /// Whether the window system has requested a break in presentation.
+    fn suspended(&self) -> bool {
+        false
+    }
+
     /// Drain pending events without blocking. Returns how many were
     /// delivered to `sink`.
     fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error>;

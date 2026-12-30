@@ -94,6 +94,7 @@ mod imp {
         wm_delete: u32,
         inbox: Vec<u8>,
         seq: u16,
+        unmapped: bool,
     }
 
     fn pad4(n: usize) -> usize {
@@ -251,6 +252,7 @@ mod imp {
             wm_delete: 0,
             inbox: Vec::new(),
             seq: 0,
+            unmapped: false,
         };
         let wm_protocols = win.intern_atom("WM_PROTOCOLS")?;
         win.wm_delete = win.intern_atom("WM_DELETE_WINDOW")?;
@@ -447,6 +449,27 @@ mod imp {
                 .map_err(|_| Error::Closed)?;
             result
         }
+        fn suspended(&self) -> bool {
+            self.unmapped
+        }
+
+        fn wait(&mut self) -> Result<(), Error> {
+            if self.inbox.len() < 32 {
+                let mut packet = [0; 32];
+                let rest = &mut packet[self.inbox.len()..];
+                self.stream
+                    .set_nonblocking(false)
+                    .map_err(|_| Error::Closed)?;
+                let read = self.read_exact(rest);
+                self.stream
+                    .set_nonblocking(true)
+                    .map_err(|_| Error::Closed)?;
+                read?;
+                self.inbox.extend_from_slice(rest);
+            }
+            Ok(())
+        }
+
         fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
             let mut buf = [0u8; 8192];
             loop {
@@ -461,8 +484,11 @@ mod imp {
             while self.inbox.len() >= 32 {
                 let mut packet = [0u8; 32];
                 packet.copy_from_slice(&self.inbox[..32]);
-                if packet[0] == 0 {
-                    return Err(Error::ConnectFailed);
+                match packet[0] & 0x7f {
+                    0 => return Err(Error::ConnectFailed),
+                    18 => self.unmapped = true,
+                    19 => self.unmapped = false,
+                    _ => {}
                 }
                 self.inbox.drain(..32);
                 if let Some(ev) = decode_event(&packet, self.wm_delete) {

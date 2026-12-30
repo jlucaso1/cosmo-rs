@@ -38,6 +38,10 @@ pub fn translate(message: u32, wparam: usize, lparam: isize) -> Option<Event> {
     let signed16 = |v: i32| v as i16 as i32;
     match message {
         msg::CLOSE | msg::DESTROY => Some(Event::Close),
+        msg::SIZE if wparam == 1 => Some(Event::Resize {
+            width: 0,
+            height: 0,
+        }),
         msg::SIZE => Some(Event::Resize {
             width: lo(lparam) as u32,
             height: hi(lparam) as u32,
@@ -248,6 +252,7 @@ mod imp {
                 style: u32, x: i32, y: i32, w: i32, h: i32, parent: Hwnd,
                 menu: *mut c_void, inst: *mut c_void, param: *mut c_void) -> Hwnd;
             def_window_proc: DefWindowProcW(h: Hwnd, m: u32, w: usize, l: isize) -> isize;
+            wait_message: MsgWaitForMultipleObjectsEx(count:u32,handles:*const Hwnd,timeout:u32,mask:u32,flags:u32)->u32;
             peek_message: PeekMessageW(m: *mut Msg, h: Hwnd, min: u32, max: u32, remove: u32) -> i32;
             translate_message: TranslateMessage(m: *const Msg) -> i32;
             dispatch_message: DispatchMessageW(m: *const Msg) -> isize;
@@ -377,6 +382,7 @@ mod imp {
     pub struct Win32Window {
         api: &'static Api,
         hwnd: Hwnd,
+        minimized: bool,
         width: u32,
         height: u32,
     }
@@ -465,6 +471,7 @@ mod imp {
             Ok(Win32Window {
                 api,
                 hwnd,
+                minimized: false,
                 width: width as u32,
                 height: height as u32,
             })
@@ -535,6 +542,35 @@ mod imp {
             Ok(())
         }
 
+        fn suspended(&self) -> bool {
+            self.minimized
+        }
+
+        fn wait(&mut self) -> Result<(), Error> {
+            let ready = QUEUES
+                .with_borrow(|queues| queues.get(&self.hwnd).map(|q| !q.is_empty()))
+                .ok_or(Error::Closed)?;
+            if !ready {
+                const QS_ALLINPUT: u32 = 0x1cff;
+                const MWMO_INPUTAVAILABLE: u32 = 4;
+                // Include messages that were observed but not removed by
+                // another message pump on this thread.
+                let result = unsafe {
+                    (self.api.wait_message)(
+                        0,
+                        core::ptr::null(),
+                        u32::MAX,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    )
+                };
+                if result == u32::MAX {
+                    return Err(Error::Closed);
+                }
+            }
+            Ok(())
+        }
+
         fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
             // SAFETY: msg is a valid out-pointer; hwnd is ours.
             unsafe {
@@ -578,12 +614,12 @@ mod imp {
                 return Ok(0);
             }
             for ev in events.drain(..) {
-                if let Event::Resize { width, height } = ev
-                    && width > 0
-                    && height > 0
-                {
-                    self.width = width;
-                    self.height = height;
+                if let Event::Resize { width, height } = ev {
+                    self.minimized = width == 0 || height == 0;
+                    if !self.minimized {
+                        self.width = width;
+                        self.height = height;
+                    }
                 }
                 sink(ev);
             }
@@ -679,6 +715,13 @@ mod tests {
     #[test]
     fn translate_size_and_key() {
         let lparam = (600isize << 16) | 960;
+        assert_eq!(
+            translate(msg::SIZE, 1, lparam),
+            Some(Event::Resize {
+                width: 0,
+                height: 0
+            })
+        );
         assert_eq!(
             translate(msg::SIZE, 0, lparam),
             Some(Event::Resize {
