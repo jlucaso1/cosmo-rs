@@ -118,7 +118,7 @@ jobs:
         env:
           COSMO_EXPECT_OS: Windows
           COSMO_OPEN_WINDOW: "1"
-          WINEPREFIX: ${{ runner.temp }}/wine-cosmo
+          WINEPREFIX: /root/wine-cosmo
           WINEDLLOVERRIDES: "mscoree,mshtml,winemenubuilder.exe=d"
           WINEDEBUG: "-all"
         run: |
