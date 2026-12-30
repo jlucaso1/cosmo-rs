@@ -96,6 +96,24 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
           xvfb-run -a sh target/hello.com
+      - name: Run the APE on headless Wayland
+        env:
+          COSMO_EXPECT_OS: Linux
+          COSMO_OPEN_WINDOW: "1"
+          WAYLAND_DISPLAY: ci-wayland
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends weston
+          unset DISPLAY
+          XDG_RUNTIME_DIR=$(mktemp -d "$RUNNER_TEMP/wayland.XXXXXX")
+          export XDG_RUNTIME_DIR
+          weston --backend=headless --renderer=pixman --no-config --socket="$WAYLAND_DISPLAY" &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          for _ in {1..100}; do
+            test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && break
+            sleep 0.05
+          done
+          timeout 20 sh target/hello.com
       - uses: actions/upload-artifact@v4
         with:
           name: hello-ape

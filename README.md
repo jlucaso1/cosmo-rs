@@ -25,7 +25,7 @@ The library crate is named `cosmo`, so code writes `cosmo::os::Os::current()`.
 - `window` (feature) — window, input and software present, one backend per
   OS behind features, picked at runtime inside an APE:
   - `x11` — X11 wire protocol over a socket, `PutImage` present.
-  - `wayland` — Wayland wire protocol, `xdg-shell`, shm present.
+  - `wayland` uses xdg-shell, seat input, shared buffers and compositor decorations.
   - `win32` — Win32 via `cosmo_dlopen` on system DLLs in an APE, direct
     linking natively. Nothing embedded or extracted.
   - `macos` — AppKit via the Objective-C runtime, `cosmo_dlopen` in an
@@ -40,15 +40,20 @@ The library crate is named `cosmo`, so code writes `cosmo::os::Os::current()`.
 | Linux x86-64 | CI | CI (X11 under Xvfb) | CI (`sh hello.com`, X11 under Xvfb) |
 | Windows x86-64 | CI | CI (real window on runner) | CI (Wine under Xvfb, open, present and poll) |
 | macOS arm64 | CI | CI (real window on runner) | not yet (needs arm64/fat APE) |
-| Wayland | protocol unit tests | compositor run not in CI | — |
+| Wayland | protocol unit tests | headless Weston | CI (Weston) |
 | BSDs | compile via cosmo cfg check | untested | untested |
 
 Wine 11.23 runs the x86-64 APE. Ubuntu 26.04's Wine 10 repeatedly fails
 to map shared memory during Cosmopolitan startup, before `main`.
 
 The APE `hello` example is ~0.87 MB single-arch x86-64 with all backends.
-Known gaps: Wayland seat input (keyboard/pointer), macOS text input/IME,
+Known gaps include macOS text input/IME and
 fat x86-64+arm64 APE via `apelink` (doubles size, opt-in later).
+
+Window dimensions are drawable pixels. On Wayland, fractional scaling
+uses the compositor's preferred scale for both the viewport and pointer
+coordinates. If the compositor declines server decorations and X11 is
+available, the default window uses X11 for managed borders and controls.
 
 ## Use it in your crate
 
