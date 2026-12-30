@@ -40,6 +40,25 @@ unsafe extern "C" {
     pub fn cosmo_dlclose(handle: *mut c_void) -> i32;
 }
 
+// The Linux target bakes its own CLOCK_MONOTONIC number into Instant.
+// timespec_mono reads Cosmopolitan's runtime clock ID, including on XNU.
+#[cfg(all(cosmo, feature = "window", feature = "std"))]
+pub(crate) fn monotonic_time() -> core::time::Duration {
+    #[repr(C)]
+    struct Timespec {
+        seconds: i64,
+        nanos: i64,
+    }
+    unsafe extern "C" {
+        fn timespec_mono() -> Timespec;
+    }
+
+    // SAFETY: Cosmopolitan returns two signed 64-bit fields by value
+    // and guarantees a normalized, nonnegative monotonic timestamp.
+    let time = unsafe { timespec_mono() };
+    core::time::Duration::new(time.seconds as u64, time.nanos as u32)
+}
+
 /// The raw `__hostos` bitmask inside an APE; `0` in a native build, where
 /// the host is known at compile time instead.
 pub fn hostos_bits() -> i32 {

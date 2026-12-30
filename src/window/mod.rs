@@ -22,14 +22,18 @@ pub mod win32;
 #[cfg(feature = "x11")]
 pub mod x11;
 
-/// Monotonic time for animation and frame deadlines. The APE's Linux
-/// clock can report identical readings across a full render on Wine.
+/// Monotonic time for animation and frame deadlines. Portable binaries
+/// use the host clock selected by Cosmopolitan, or the performance
+/// counter on Windows for sub-frame resolution.
 #[cfg(feature = "std")]
 pub struct FrameClock(Clock);
 
 #[cfg(feature = "std")]
 enum Clock {
+    #[cfg(not(cosmo))]
     Standard(std::time::Instant),
+    #[cfg(cosmo)]
+    Portable(std::time::Duration),
     #[cfg(all(feature = "win32", any(windows, cosmo)))]
     Windows(win32::PerformanceClock),
 }
@@ -43,12 +47,18 @@ impl FrameClock {
         {
             return Self(Clock::Windows(clock));
         }
+        #[cfg(cosmo)]
+        return Self(Clock::Portable(crate::sys::monotonic_time()));
+        #[cfg(not(cosmo))]
         Self(Clock::Standard(std::time::Instant::now()))
     }
 
     pub fn elapsed(&self) -> std::time::Duration {
         match &self.0 {
+            #[cfg(not(cosmo))]
             Clock::Standard(start) => start.elapsed(),
+            #[cfg(cosmo)]
+            Clock::Portable(start) => crate::sys::monotonic_time().saturating_sub(*start),
             #[cfg(all(feature = "win32", any(windows, cosmo)))]
             Clock::Windows(clock) => clock.elapsed(),
         }

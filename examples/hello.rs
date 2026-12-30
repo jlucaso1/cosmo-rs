@@ -13,7 +13,8 @@ fn main() {
 
     #[cfg(feature = "window")]
     if std::env::var_os("COSMO_OPEN_WINDOW").is_some() {
-        use cosmo::window::{Framebuffer, WindowOptions};
+        use cosmo::window::{FrameClock, Framebuffer, WindowOptions};
+        let clock = FrameClock::start();
         let mut window = cosmo::window::open(WindowOptions {
             title: "hello from cosmo",
             width: 320,
@@ -32,6 +33,9 @@ fn main() {
         window.present(&frame).expect("present frame");
         let mut events = 0;
         window.poll(&mut |_| events += 1).expect("poll events");
-        println!("presented one frame, {events} events");
+        println!(
+            "presented one frame, {events} events in {:?}",
+            clock.elapsed()
+        );
     }
 }
