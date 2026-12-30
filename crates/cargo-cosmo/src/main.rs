@@ -163,7 +163,152 @@ struct BuildOpts {
     features: Option<String>,
 }
 
-fn build_one(arch: &str, opts: &BuildOpts, cosmocc: &Path) -> Result<PathBuf, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    Bin(String),
+    Example(String),
+}
+
+impl Target {
+    fn name(&self) -> &str {
+        match self {
+            Target::Bin(n) | Target::Example(n) => n,
+        }
+    }
+    fn flag(&self) -> &'static str {
+        match self {
+            Target::Bin(_) => "--bin",
+            Target::Example(_) => "--example",
+        }
+    }
+}
+
+/// Discover bin/example targets of the default workspace members via
+/// `cargo metadata`, so a library crate never compiles std only to fail
+/// in apelink on a binary that does not exist.
+fn discover_targets() -> Result<Vec<Target>, String> {
+    let out = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .output()
+        .map_err(|e| format!("cargo metadata: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(parse_targets(&text))
+}
+
+/// Minimal extraction from cargo metadata JSON: default members first,
+/// then each package's targets with their kinds. Dependency-free by design.
+fn parse_targets(json: &str) -> Vec<Target> {
+    let defaults = json_array_strings(json, "\"workspace_default_members\"");
+    let mut targets = Vec::new();
+    let mut search_from = 0;
+    while let Some(rel) = json[search_from..].find("\"targets\":[") {
+        let at = search_from + rel;
+        let section_start = at + "\"targets\":[".len();
+        let section = json[section_start..]
+            .split("],\"features\"")
+            .next()
+            .unwrap_or("");
+        // Package id is the last "id":"..." before its targets; only
+        // default workspace members contribute targets.
+        let id = json[..at]
+            .rfind("\"id\":\"")
+            .map(|i| json[i + 6..].split('"').next().unwrap_or(""));
+        if defaults.is_empty() || id.is_some_and(|id| defaults.iter().any(|d| d == id)) {
+            // Each target object is {"kind":["..."],...,"name":"..."}.
+            for obj in section.split("{\"kind\":[\"").skip(1) {
+                let kind = obj.split('"').next().unwrap_or("");
+                let Some(name_at) = obj.find("\"name\":\"") else {
+                    continue;
+                };
+                let name = obj[name_at + 8..].split('"').next().unwrap_or("");
+                match kind {
+                    "bin" => targets.push(Target::Bin(name.to_owned())),
+                    "example" => targets.push(Target::Example(name.to_owned())),
+                    _ => {}
+                }
+            }
+        }
+        search_from = section_start;
+    }
+    targets
+}
+
+fn json_array_strings(json: &str, key: &str) -> Vec<String> {
+    let Some(at) = json.find(key) else {
+        return Vec::new();
+    };
+    let rest = &json[at + key.len()..];
+    let Some(open) = rest.find('[') else {
+        return Vec::new();
+    };
+    let Some(close) = rest[open..].find(']') else {
+        return Vec::new();
+    };
+    rest[open + 1..open + close]
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn select_target(opts: &BuildOpts, available: &[Target]) -> Result<Target, String> {
+    let listing = if available.is_empty() {
+        "none".to_owned()
+    } else {
+        available
+            .iter()
+            .map(|t| format!("{} {}", t.flag(), t.name()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if let Some(bin) = &opts.bin {
+        return available
+            .iter()
+            .find(|t| matches!(t, Target::Bin(n) if n == bin))
+            .cloned()
+            .ok_or_else(|| format!("no bin target `{bin}`; available: {listing}"));
+    }
+    if let Some(example) = &opts.example {
+        return available
+            .iter()
+            .find(|t| matches!(t, Target::Example(n) if n == example))
+            .cloned()
+            .ok_or_else(|| format!("no example target `{example}`; available: {listing}"));
+    }
+    let bins: Vec<&Target> = available
+        .iter()
+        .filter(|t| matches!(t, Target::Bin(_)))
+        .collect();
+    if bins.len() == 1 {
+        return Ok(bins[0].clone());
+    }
+    if bins.is_empty() {
+        let examples: Vec<&Target> = available
+            .iter()
+            .filter(|t| matches!(t, Target::Example(_)))
+            .collect();
+        if examples.len() == 1 {
+            return Ok(examples[0].clone());
+        }
+    }
+    Err(format!(
+        "no default target: this crate has no sole bin (or sole example); pick one with --bin/--example. Available: {listing}"
+    ))
+}
+
+fn build_one(
+    arch: &str,
+    opts: &BuildOpts,
+    target: &Target,
+    cosmocc: &Path,
+) -> Result<PathBuf, String> {
     let spec = PathBuf::from(format!("targets/{arch}-unknown-linux-cosmo.json"));
     if !spec.exists() {
         std::fs::create_dir_all("targets").map_err(|e| e.to_string())?;
@@ -185,32 +330,13 @@ fn build_one(arch: &str, opts: &BuildOpts, cosmocc: &Path) -> Result<PathBuf, St
         .env("COSMO_ARCH", arch)
         // strip=none: cosmocc's linker needs the ELF symbol table.
         .env("RUSTFLAGS", "--cfg cosmo -C strip=none");
-    if let Some(example) = &opts.example {
-        cmd.args(["--example", example]);
-    }
-    if let Some(bin) = &opts.bin {
-        cmd.args(["--bin", bin]);
-    }
+    cmd.args([target.flag(), target.name()]);
     if let Some(features) = &opts.features {
         cmd.args(["--features", features]);
     }
     run(&mut cmd)?;
-    let name = opts
-        .example
-        .clone()
-        .or_else(|| opts.bin.clone())
-        .unwrap_or_else(|| {
-            // Default: package name from Cargo.toml, dashes kept.
-            std::fs::read_to_string("Cargo.toml")
-                .ok()
-                .and_then(|s| {
-                    s.lines()
-                        .find(|l| l.trim_start().starts_with("name"))
-                        .and_then(|l| l.split('"').nth(1).map(str::to_owned))
-                })
-                .unwrap_or_else(|| "app".into())
-        });
-    let sub = if opts.example.is_some() {
+    let name = target.name();
+    let sub = if matches!(target, Target::Example(_)) {
         "examples/"
     } else {
         ""
@@ -221,8 +347,15 @@ fn build_one(arch: &str, opts: &BuildOpts, cosmocc: &Path) -> Result<PathBuf, St
 }
 
 fn build(opts: &BuildOpts) -> Result<PathBuf, String> {
+    let target = select_target(opts, &discover_targets()?)?;
     let cosmocc = ensure_cosmocc()?;
-    let dbg = build_one("x86_64", opts, &cosmocc)?;
+    let dbg = build_one("x86_64", opts, &target, &cosmocc)?;
+    if !dbg.exists() {
+        return Err(format!(
+            "cargo build did not produce {}; not running apelink",
+            dbg.display()
+        ));
+    }
     let name = dbg
         .file_name()
         .and_then(|n| n.to_str())
@@ -239,7 +372,13 @@ fn build(opts: &BuildOpts) -> Result<PathBuf, String> {
         .arg("-l")
         .arg(cosmocc.join("bin/ape-x86_64.elf"));
     if opts.fat {
-        let dbg_arm = build_one("aarch64", opts, &cosmocc)?;
+        let dbg_arm = build_one("aarch64", opts, &target, &cosmocc)?;
+        if !dbg_arm.exists() {
+            return Err(format!(
+                "cargo build did not produce {}; not running apelink",
+                dbg_arm.display()
+            ));
+        }
         apelink
             .arg("-l")
             .arg(cosmocc.join("bin/ape-aarch64.elf"))
@@ -413,5 +552,51 @@ mod tests {
     fn spec_names_linker() {
         assert!(target_spec("x86_64").contains("\"linker\": \"cargo-cosmo\""));
         assert!(target_spec("aarch64").contains("aarch64-unknown-linux-musl"));
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    fn opts() -> BuildOpts {
+        BuildOpts {
+            fat: false,
+            example: None,
+            bin: None,
+            features: None,
+        }
+    }
+
+    #[test]
+    fn library_crate_defaults_to_sole_example() {
+        let available = vec![Target::Example("hello".into())];
+        assert_eq!(select_target(&opts(), &available).unwrap(), available[0]);
+    }
+
+    #[test]
+    fn sole_bin_wins_over_examples() {
+        let available = vec![Target::Bin("app".into()), Target::Example("demo".into())];
+        assert_eq!(select_target(&opts(), &available).unwrap(), available[0]);
+    }
+
+    #[test]
+    fn no_target_errors_with_listing() {
+        let err = select_target(&opts(), &[]).unwrap_err();
+        assert!(err.contains("Available: none"), "{err}");
+    }
+
+    #[test]
+    fn unknown_explicit_target_errors_with_listing() {
+        let mut o = opts();
+        o.bin = Some("nope".into());
+        let err = select_target(&o, &[Target::Example("hello".into())]).unwrap_err();
+        assert!(err.contains("--example hello"), "{err}");
+    }
+
+    #[test]
+    fn parse_targets_respects_default_members() {
+        let json = r#"{"packages":[{"name":"lib","id":"path+file:///x#0.1.0","targets":[{"kind":["lib"],"name":"lib"},{"kind":["example"],"name":"hello"}],"features":{}},{"name":"tool","id":"path+file:///x/tool#0.1.0","targets":[{"kind":["bin"],"name":"tool"}],"features":{}}],"workspace_default_members":["path+file:///x#0.1.0"]}"#;
+        assert_eq!(parse_targets(json), vec![Target::Example("hello".into())]);
     }
 }
