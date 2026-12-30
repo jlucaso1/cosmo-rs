@@ -17,13 +17,10 @@ pub fn decode_event(packet: &[u8; 32], wm_delete: u32) -> Option<Event> {
     let u32_at =
         |o: usize| u32::from_le_bytes([packet[o], packet[o + 1], packet[o + 2], packet[o + 3]]);
     match kind {
-        2 => Some(Event::Key {
-            code: detail as u32,
-            pressed: true,
-        }),
-        3 => Some(Event::Key {
-            code: detail as u32,
-            pressed: false,
+        // The XKB evdev keycode set reserves the first eight codes.
+        2 | 3 => Some(Event::Key {
+            code: u32::from(detail.checked_sub(8)?),
+            pressed: kind == 2,
         }),
         4 | 5 => {
             let (x, y) = (i16_at(24), i16_at(26));
@@ -462,14 +459,25 @@ mod tests {
     fn decode_key_and_close() {
         let mut p = [0u8; 32];
         p[0] = 2;
-        p[1] = 38;
+        p[1] = 9;
         assert_eq!(
             decode_event(&p, 99),
             Some(Event::Key {
-                code: 38,
+                code: 1,
                 pressed: true
             })
         );
+        p[0] = 3;
+        p[1] = 24;
+        assert_eq!(
+            decode_event(&p, 99),
+            Some(Event::Key {
+                code: 16,
+                pressed: false
+            })
+        );
+        p[1] = 7;
+        assert_eq!(decode_event(&p, 99), None);
         let mut p = [0u8; 32];
         p[0] = 33;
         p[12..16].copy_from_slice(&99u32.to_le_bytes());
