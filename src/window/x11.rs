@@ -73,7 +73,7 @@ pub fn put_image_header(
     h[8..12].copy_from_slice(&gc.to_le_bytes());
     h[12..14].copy_from_slice(&width.to_le_bytes());
     h[14..16].copy_from_slice(&height.to_le_bytes());
-    h[20] = depth;
+    h[21] = depth;
     h
 }
 
@@ -348,6 +348,35 @@ mod imp {
             Ok(self.window)
         }
 
+        #[cfg(test)]
+        pub(crate) fn read_pixel(&mut self) -> Result<u32, Error> {
+            self.stream
+                .set_nonblocking(false)
+                .map_err(|_| Error::Closed)?;
+            let mut req = [0u8; 20];
+            req[..4].copy_from_slice(&[73, 2, 5, 0]); // GetImage, ZPixmap
+            req[4..8].copy_from_slice(&self.window.to_le_bytes());
+            req[12..16].copy_from_slice(&[1, 0, 1, 0]);
+            req[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+            self.send(&req)?;
+            loop {
+                let mut packet = [0; 32];
+                self.read_exact(&mut packet)?;
+                match packet[0] {
+                    0 => return Err(Error::ConnectFailed),
+                    1 => {
+                        assert_eq!(&packet[4..8], &1u32.to_le_bytes());
+                        let mut pixel = [0; 4];
+                        self.read_exact(&mut pixel)?;
+                        self.stream
+                            .set_nonblocking(true)
+                            .map_err(|_| Error::Closed)?;
+                        return Ok(u32::from_le_bytes(pixel));
+                    }
+                    _ => self.inbox.extend_from_slice(&packet),
+                }
+            }
+        }
         fn present_inner(&mut self, frame: &Framebuffer<'_>) -> Result<(), Error> {
             let w = frame.width.min(self.width);
             let h = frame.height.min(self.height);
@@ -432,6 +461,9 @@ mod imp {
             while self.inbox.len() >= 32 {
                 let mut packet = [0u8; 32];
                 packet.copy_from_slice(&self.inbox[..32]);
+                if packet[0] == 0 {
+                    return Err(Error::ConnectFailed);
+                }
                 self.inbox.drain(..32);
                 if let Some(ev) = decode_event(&packet, self.wm_delete) {
                     if let Event::Resize { width, height } = ev {
@@ -516,7 +548,7 @@ mod tests {
         assert_eq!(h[0], 72);
         assert_eq!(u16::from_le_bytes([h[2], h[3]]), (24 + 32) / 4);
         assert_eq!(u16::from_le_bytes([h[12], h[13]]), 4);
-        assert_eq!(h[20], 24);
+        assert_eq!(&h[20..], &[0, 24, 0, 0]);
     }
 
     /// Real server round-trip when a display exists (CI runs Xvfb);
@@ -541,6 +573,7 @@ mod tests {
             stride: 64,
         };
         win.present(&fb).expect("present");
+        assert_eq!(win.read_pixel().unwrap() & 0x00ff_ffff, 0x00336699);
         let mut events = Vec::new();
         win.poll(&mut |e| events.push(e)).expect("poll");
     }
