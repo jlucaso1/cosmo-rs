@@ -155,6 +155,43 @@ pub trait Window {
     /// Present one frame. The framebuffer must match [`Window::size`];
     /// backends copy or blit it before returning.
     fn present(&mut self, frame: &Framebuffer<'_>) -> Result<(), Error>;
+    /// Paint a complete frame. The callback may receive a different buffer
+    /// each time. Backends without writable presentation storage reuse
+    /// `scratch`. The callback is skipped if the window closes or resizes
+    /// while waiting for a free buffer.
+    #[cfg(feature = "std")]
+    fn draw(
+        &mut self,
+        scratch: &mut Vec<u32>,
+        paint: &mut dyn FnMut(Framebuffer<'_>),
+    ) -> Result<(), Error> {
+        let (width, height) = self.size();
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(Error::ConnectFailed)?;
+        if len == 0 {
+            return Ok(());
+        }
+        if len > scratch.len() {
+            scratch
+                .try_reserve_exact(len - scratch.len())
+                .map_err(|_| Error::ConnectFailed)?;
+        }
+        scratch.resize(len, 0);
+        paint(Framebuffer {
+            pixels: scratch,
+            width,
+            height,
+            stride: width,
+        });
+        self.present(&Framebuffer {
+            pixels: scratch,
+            width,
+            height,
+            stride: width,
+        })
+    }
+
     /// Drain pending events without blocking. Returns how many were
     /// delivered to `sink`.
     fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error>;

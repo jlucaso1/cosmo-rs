@@ -773,12 +773,12 @@ mod imp {
         Ok(win)
     }
 
-    impl Window for WaylandWindow {
-        fn size(&self) -> (u32, u32) {
-            (self.width, self.height)
-        }
-
-        fn present(&mut self, frame: &Framebuffer<'_>) -> Result<(), Error> {
+    impl WaylandWindow {
+        fn paint(
+            &mut self,
+            paint: &mut dyn FnMut(Framebuffer<'_>) -> Result<(), Error>,
+        ) -> Result<(), Error> {
+            let (w, h) = self.size();
             // Keep at most three buffers in flight. Waiting for release can
             // also read input, so dispatch always queues events for poll.
             let index = loop {
@@ -794,35 +794,64 @@ mod imp {
                     break self.buffers.len() - 1;
                 } else {
                     self.read_batch()?;
-                    if self.events.contains(&Event::Close) {
+                    if self.size() != (w, h) || self.events.contains(&Event::Close) {
                         return Ok(());
                     }
                 }
             };
-            let (w, h) = self.size();
-            if (frame.width, frame.height) != (w, h) {
-                return Ok(());
-            }
+
             let buffer = &mut self.buffers[index];
             let id = buffer.id;
             // The mapping has exactly w*h pixels and the compositor released it.
             let dst =
                 unsafe { std::slice::from_raw_parts_mut(buffer.ptr.cast::<u32>(), buffer.len / 4) };
-            let width = w as usize;
-            let stride = frame.stride as usize;
-            if stride < width {
-                return Err(Error::ConnectFailed);
-            }
-            for (y, row) in dst.chunks_exact_mut(width).enumerate() {
-                let start = y.checked_mul(stride).ok_or(Error::ConnectFailed)?;
-                let end = start.checked_add(width).ok_or(Error::ConnectFailed)?;
-                row.copy_from_slice(frame.pixels.get(start..end).ok_or(Error::ConnectFailed)?);
-            }
+            paint(Framebuffer {
+                pixels: dst,
+                width: w,
+                height: h,
+                stride: w,
+            })?;
             buffer.busy = true;
             self.stream
                 .wire()?
                 .write_all(&commit(id, w, h))
                 .map_err(|_| Error::Closed)
+        }
+    }
+
+    impl Window for WaylandWindow {
+        fn size(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        fn present(&mut self, frame: &Framebuffer<'_>) -> Result<(), Error> {
+            if (frame.width, frame.height) != self.size() {
+                return Ok(());
+            }
+            self.paint(&mut |dst| {
+                let width = dst.width as usize;
+                let stride = frame.stride as usize;
+                if stride < width {
+                    return Err(Error::ConnectFailed);
+                }
+                for (y, row) in dst.pixels.chunks_exact_mut(width).enumerate() {
+                    let start = y.checked_mul(stride).ok_or(Error::ConnectFailed)?;
+                    let end = start.checked_add(width).ok_or(Error::ConnectFailed)?;
+                    row.copy_from_slice(frame.pixels.get(start..end).ok_or(Error::ConnectFailed)?);
+                }
+                Ok(())
+            })
+        }
+
+        fn draw(
+            &mut self,
+            _scratch: &mut Vec<u32>,
+            paint: &mut dyn FnMut(Framebuffer<'_>),
+        ) -> Result<(), Error> {
+            self.paint(&mut |frame| {
+                paint(frame);
+                Ok(())
+            })
         }
 
         fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
