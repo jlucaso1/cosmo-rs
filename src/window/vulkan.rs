@@ -225,13 +225,29 @@ impl Drop for Xcb {
     }
 }
 
+// A Window vtable would keep every CPU presenter and its dependencies
+// linked into an executable that only presents through Vulkan.
+trait Events {
+    fn size(&self) -> (u32, u32);
+    fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error>;
+}
+
+impl<W: Window> Events for W {
+    fn size(&self) -> (u32, u32) {
+        Window::size(self)
+    }
+    fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
+        Window::poll(self, sink)
+    }
+}
+
 /// The renderer must drop its swapchain and logical device before this window.
 pub struct VulkanWindow {
     surface: Handle,
     destroy: Handle,
     instance: Instance,
     _xcb: Option<Xcb>,
-    window: Box<dyn Window>,
+    window: Box<dyn Events>,
 }
 
 impl VulkanWindow {
