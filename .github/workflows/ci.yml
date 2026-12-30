@@ -96,8 +96,25 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
           xvfb-run -a sh target/hello.com
-      - name: Open, present and poll the APE under Wine
-        timeout-minutes: 5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hello-ape
+          path: target/hello.com
+
+  wine:
+    name: Open, present and poll the APE under Wine
+    needs: ape
+    runs-on: ubuntu-latest
+    # Ubuntu 26.04 ships Wine 10, which loops in MapViewOfFileEx before main.
+    container: archlinux:base
+    timeout-minutes: 8
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: hello-ape
+      - name: Install Wine and Xvfb
+        run: pacman -Syu --noconfirm --needed wine xorg-server-xvfb xorg-xauth ttf-dejavu
+      - name: Run the Windows GUI smoke test
         env:
           COSMO_EXPECT_OS: Windows
           COSMO_OPEN_WINDOW: "1"
@@ -105,15 +122,10 @@ jobs:
           WINEDLLOVERRIDES: "mscoree,mshtml,winemenubuilder.exe=d"
           WINEDEBUG: "-all"
         run: |
-          sudo apt-get install -y -qq --no-install-recommends wine64
-          export PATH="/usr/lib/wine:$PATH"
+          wine --version
           timeout -k 5s 150s xvfb-run -a bash -euo pipefail -c '
-            timeout -k 5s 90s wine64 wineboot.exe -i
-            timeout -k 5s 40s wine64 target/hello.com | tee wine.log
+            timeout -k 5s 90s wineboot -i
+            timeout -k 5s 40s wine ./hello.com | tee wine.log
             grep -F "running on Windows" wine.log
             grep -F "presented one frame" wine.log
           '
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hello-ape
-          path: target/hello.com

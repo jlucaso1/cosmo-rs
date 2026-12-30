@@ -43,6 +43,9 @@ The library crate is named `cosmo`, so code writes `cosmo::os::Os::current()`.
 | Wayland | protocol unit tests | compositor run not in CI | — |
 | BSDs | compile via cosmo cfg check | untested | untested |
 
+Wine 11.23 runs the x86-64 APE. Ubuntu 26.04's Wine 10 repeatedly fails
+to map shared memory during Cosmopolitan startup, before `main`.
+
 The APE `hello` example is ~0.87 MB single-arch x86-64 with all backends.
 Known gaps: Wayland seat input (keyboard/pointer), macOS text input/IME,
 fat x86-64+arm64 APE via `apelink` (doubles size, opt-in later).
