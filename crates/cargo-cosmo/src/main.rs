@@ -409,7 +409,16 @@ fn linker_mode(args: &[String]) -> Result<(), String> {
         std::env::var("COSMO").map_err(|_| "COSMO not set (run via cargo cosmo build)")?;
     let arch = std::env::var("COSMO_ARCH").unwrap_or_else(|_| "x86_64".into());
     let cc = PathBuf::from(cosmocc).join(format!("bin/{arch}-unknown-cosmo-cc"));
-    run(Command::new(cc).args(args))
+    let mut linker = Command::new(cc);
+    // Linux binfmt_misc may hand cosmocc's MZ helpers to Wine. Keep the
+    // linker headless and leave explicit Wine diagnostics intact.
+    if cfg!(target_os = "linux") {
+        linker.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+        if std::env::var_os("WINEDEBUG").is_none() {
+            linker.env("WINEDEBUG", "-all");
+        }
+    }
+    run(linker.args(args))
 }
 
 fn parse_opts(args: &[String]) -> BuildOpts {
@@ -485,7 +494,7 @@ fn sha256_hex(data: &[u8]) -> String {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for block in msg.chunks_exact(64) {
+    for block in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
