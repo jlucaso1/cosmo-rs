@@ -138,6 +138,15 @@ mod imp {
     }
 
     #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
     struct Msg {
         hwnd: Hwnd,
         message: u32,
@@ -232,6 +241,8 @@ mod imp {
 
     win32_api! {
         "user32" {
+            adjust_window_rect: AdjustWindowRectEx(rect: *mut Rect, style: u32, menu: i32, ex: u32) -> i32;
+            system_parameters: SystemParametersInfoW(action: u32, param: u32, data: *mut c_void, flags: u32) -> i32;
             register_class: RegisterClassW(class: *const WndClassW) -> u16;
             create_window: CreateWindowExW(ex: u32, class: *const u16, title: *const u16,
                 style: u32, x: i32, y: i32, w: i32, h: i32, parent: Hwnd,
@@ -350,15 +361,38 @@ mod imp {
             if atom == 0 {
                 return Err(Error::ConnectFailed);
             }
+            const STYLE: u32 = 0x00CF_0000 | 0x1000_0000; // WS_OVERLAPPEDWINDOW | WS_VISIBLE
+            const SPI_GETWORKAREA: u32 = 0x0030;
+            let mut rect = Rect {
+                right: width,
+                bottom: height,
+                ..Rect::default()
+            };
+            let mut work = Rect::default();
+            if (api.adjust_window_rect)(&mut rect, STYLE, 0, 0) == 0
+                || (api.system_parameters)(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0) == 0
+            {
+                return Err(Error::ConnectFailed);
+            }
+            let outer_w = rect
+                .right
+                .checked_sub(rect.left)
+                .filter(|w| *w >= width)
+                .ok_or(Error::ConnectFailed)?;
+            let outer_h = rect
+                .bottom
+                .checked_sub(rect.top)
+                .filter(|h| *h >= height)
+                .ok_or(Error::ConnectFailed)?;
             let hwnd = (api.create_window)(
                 0,
                 usize::from(atom) as *const u16, // MAKEINTATOM
                 title.as_ptr(),
-                0x00CF_0000 | 0x1000_0000, // WS_OVERLAPPEDWINDOW | WS_VISIBLE
-                i32::MIN,                  // CW_USEDEFAULT
-                i32::MIN,
-                width,
-                height,
+                STYLE,
+                work.left + (work.right - work.left - outer_w).max(0) / 2,
+                work.top + (work.bottom - work.top - outer_h).max(0) / 2,
+                outer_w,
+                outer_h,
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
                 instance,
@@ -546,6 +580,7 @@ mod tests {
             })
             .unwrap();
         assert!(resized);
+        assert_eq!(second.size(), (960, 600));
     }
 
     #[test]
