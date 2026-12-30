@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "cargo subcommand that builds Rust crates as Cosmopolitan APE binaries"
 publish = false
+repository = "https://github.com/jlucaso1/cosmo-rs"
 
 [dependencies]
 

@@ -52,7 +52,7 @@ fat x86-64+arm64 APE via `apelink` (doubles size, opt-in later).
 No shell scripts, no manual toolchain setup:
 
 ```sh
-cargo binstall cargo-cosmo   # precompiled, once a release is cut
+cargo binstall --git https://github.com/jlucaso1/cosmo-rs cargo-cosmo   # precompiled from GitHub Releases
 # or from source:
 cargo install --git https://github.com/jlucaso1/cosmo-rs cargo-cosmo
 # in your crate, with cosmo-rs as a git dependency (above):
