@@ -551,6 +551,7 @@ mod tests {
         assert_eq!(&h[20..], &[0, 24, 0, 0]);
     }
 
+    #[cfg(all(feature = "std", any(unix, cosmo)))]
     /// Real server round-trip when a display exists (CI runs Xvfb);
     /// skipped silently on headless hosts.
     #[test]
