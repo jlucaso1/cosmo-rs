@@ -96,9 +96,23 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
           xvfb-run -a sh target/hello.com
-      # Wine execution of the APE hangs in prefix creation on the runner
-      # (proven 2026-12-29, runs 52636391514/52637012809); the Windows PE
-      # path is proven by the windows-latest native job instead.
+      - name: Open, present and poll the APE under Wine
+        timeout-minutes: 5
+        env:
+          COSMO_EXPECT_OS: Windows
+          COSMO_OPEN_WINDOW: "1"
+          WINEPREFIX: ${{ runner.temp }}/wine-cosmo
+          WINEDLLOVERRIDES: "mscoree,mshtml,winemenubuilder.exe=d"
+          WINEDEBUG: "-all"
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends wine64
+          export PATH="/usr/lib/wine:$PATH"
+          timeout -k 5s 150s xvfb-run -a bash -euo pipefail -c '
+            timeout -k 5s 90s wine64 wineboot.exe -i
+            timeout -k 5s 40s wine64 target/hello.com | tee wine.log
+            grep -F "running on Windows" wine.log
+            grep -F "presented one frame" wine.log
+          '
       - uses: actions/upload-artifact@v4
         with:
           name: hello-ape
