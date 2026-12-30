@@ -56,6 +56,12 @@ uses the compositor's preferred scale for both the viewport and pointer
 coordinates. If the compositor declines server decorations and X11 is
 available, the default window uses X11 for managed borders and controls.
 
+AppKit CPU windows convert the requested display pixels to points when
+opening. `Window::size()`, resize events and pointer positions use backing
+pixels. The window can change backing scale without changing its size in
+points. On a fractionally scaled desktop the backing bitmap can be larger
+than the final image on the display.
+
 ## Frame storage and idle windows
 
 Use `Window::draw` to repaint an entire CPU frame. Pass an initially empty

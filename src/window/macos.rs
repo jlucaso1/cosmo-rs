@@ -136,6 +136,26 @@ fn read_event(
 }
 
 #[cfg(any(test, all(feature = "std", any(target_os = "macos", cosmo))))]
+fn scaled_size((w, h): (u32, u32), factor: f64) -> (u32, u32) {
+    let scale = |n| ((f64::from(n) * factor).round() as u32).max(1);
+    (scale(w), scale(h))
+}
+
+#[cfg(any(test, all(feature = "std", any(target_os = "macos", cosmo))))]
+fn display_scale(points: (f64, f64), pixels: (usize, usize), fallback: f64) -> f64 {
+    // Compare the long edges so rotation and integer rounding of the
+    // shorter edge do not skew the initial size.
+    if !points.0.is_finite()
+        || !points.1.is_finite()
+        || points.0.min(points.1) <= 0.0
+        || pixels.0.min(pixels.1) == 0
+    {
+        return fallback;
+    }
+    pixels.0.max(pixels.1) as f64 / points.0.max(points.1)
+}
+
+#[cfg(any(test, all(feature = "std", any(target_os = "macos", cosmo))))]
 fn pointer_pixels(x: f64, y: f64, height: u32, scale: f64) -> (i32, i32) {
     (
         (x * scale).floor() as i32,
@@ -341,6 +361,129 @@ mod imp {
         }
     }
 
+    impl Runtime {
+        fn frame(&self, object: Id) -> Rect {
+            type Frame = unsafe extern "C" fn(Id, Sel) -> Rect;
+            // NSRect uses a hidden structure return pointer on x86-64.
+            #[cfg(target_arch = "x86_64")]
+            let frame: Frame = unsafe { core::mem::transmute(self.msg_stret) };
+            #[cfg(not(target_arch = "x86_64"))]
+            let frame: Frame = unsafe { self.send() };
+            unsafe { frame(object, self.sel(c"frame")) }
+        }
+
+        fn backing_scale(&self, object: Id) -> f64 {
+            type Scale = unsafe extern "C" fn(Id, Sel) -> f64;
+            let scale = unsafe { self.send::<Scale>()(object, self.sel(c"backingScaleFactor")) };
+            if scale.is_finite() && scale > 0. {
+                scale
+            } else {
+                1.
+            }
+        }
+
+        fn initial_scale(&self) -> f64 {
+            let screen = self.msg_id(self.class(c"NSScreen"), c"mainScreen");
+            if screen.is_null() {
+                return 1.;
+            }
+            let fallback = self.backing_scale(screen);
+            let description = self.msg_id(screen, c"deviceDescription");
+            let key = self.nsstring("NSScreenNumber");
+            if key.is_null() {
+                return fallback;
+            }
+            // NSScreenNumber is the CGDirectDisplayID of this screen.
+            let display = unsafe {
+                let number = self.send::<unsafe extern "C" fn(Id, Sel, Id) -> Id>()(
+                    description,
+                    self.sel(c"objectForKey:"),
+                    key,
+                );
+                self.msg_void(key, c"release");
+                self.send::<unsafe extern "C" fn(Id, Sel) -> u32>()(
+                    number,
+                    self.sel(c"unsignedIntValue"),
+                )
+            };
+            if display == 0 {
+                return fallback;
+            }
+            let Some(pixels) = mode_pixels(display) else {
+                return fallback;
+            };
+            let size = self.frame(screen).size;
+            display_scale((size.width, size.height), pixels, fallback)
+        }
+    }
+
+    // The compositor's pixel-to-point ratio can differ from the backing
+    // store scale. Only the initial window placement needs the display mode.
+    fn mode_pixels(display: u32) -> Option<(usize, usize)> {
+        #[cfg(target_os = "macos")]
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGDisplayCopyDisplayMode(display: u32) -> Id;
+            fn CGDisplayModeGetPixelWidth(mode: Id) -> usize;
+            fn CGDisplayModeGetPixelHeight(mode: Id) -> usize;
+            fn CGDisplayModeRelease(mode: Id);
+        }
+        #[cfg(target_os = "macos")]
+        let (copy, width, height, release) = (
+            CGDisplayCopyDisplayMode,
+            CGDisplayModeGetPixelWidth,
+            CGDisplayModeGetPixelHeight,
+            CGDisplayModeRelease,
+        );
+        #[cfg(cosmo)]
+        let library;
+        #[cfg(cosmo)]
+        let (copy, width, height, release) = {
+            struct Library(Id);
+            impl Drop for Library {
+                fn drop(&mut self) {
+                    unsafe {
+                        crate::sys::cosmo_dlclose(self.0);
+                    }
+                }
+            }
+            let lib = crate::sys::dlopen(
+                c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+            );
+            if lib.is_null() {
+                return None;
+            }
+            library = Library(lib);
+            // Each signature matches the CoreGraphics declaration above.
+            macro_rules! symbol {
+                ($name:expr, $ty:ty) => {{
+                    let raw = unsafe { crate::sys::dlsym(library.0, $name) };
+                    if raw.is_null() {
+                        return None;
+                    }
+                    unsafe { core::mem::transmute::<Id, $ty>(raw) }
+                }};
+            }
+            type Dimension = unsafe extern "C" fn(Id) -> usize;
+            (
+                symbol!(c"CGDisplayCopyDisplayMode", unsafe extern "C" fn(u32) -> Id),
+                symbol!(c"CGDisplayModeGetPixelWidth", Dimension),
+                symbol!(c"CGDisplayModeGetPixelHeight", Dimension),
+                symbol!(c"CGDisplayModeRelease", unsafe extern "C" fn(Id)),
+            )
+        };
+        // SAFETY: The copied mode stays live through both queries.
+        unsafe {
+            let mode = copy(display);
+            if mode.is_null() {
+                return None;
+            }
+            let pixels = (width(mode), height(mode));
+            release(mode);
+            Some(pixels)
+        }
+    }
+
     #[cfg(feature = "metal")]
     mod metal {
         use super::*;
@@ -351,7 +494,6 @@ mod imp {
         pub struct MetalWindow {
             window: MacosWindow,
             layer: Id,
-            scale: f64,
             #[cfg(cosmo)]
             libraries: [Id; 2],
         }
@@ -372,27 +514,14 @@ mod imp {
                 }
                 handles
             };
-            let window = open_view(options, c"NSView")?;
+            let window = open_view(options, View::Layer)?;
             let layer = window.metal_layer()?;
-            let scale = backing_scale(&window);
             Ok(MetalWindow {
                 window,
                 layer,
-                scale,
                 #[cfg(cosmo)]
                 libraries,
             })
-        }
-
-        fn backing_scale(window: &MacosWindow) -> f64 {
-            type Scale = unsafe extern "C" fn(Id, Sel) -> f64;
-            let rt = &window.rt;
-            let scale = unsafe { rt.send::<Scale>()(window.window, rt.sel(c"backingScaleFactor")) };
-            if scale.is_finite() && scale > 0. {
-                scale
-            } else {
-                1.
-            }
         }
 
         impl MetalWindow {
@@ -426,12 +555,10 @@ mod imp {
 
         impl Events for MetalWindow {
             fn scale_factor(&self) -> f64 {
-                self.scale
+                self.window.scale
             }
             fn size(&self) -> (u32, u32) {
-                let (w, h) = Window::size(&self.window);
-                let pixels = |value| (f64::from(value) * self.scale).round() as u32;
-                (pixels(w), pixels(h))
+                Window::size(&self.window)
             }
             fn wait(&mut self) -> Result<(), Error> {
                 Window::wait(&mut self.window)
@@ -440,21 +567,7 @@ mod imp {
                 Window::suspended(&self.window)
             }
             fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
-                let before = self.size();
-                let mut count = 0;
-                self.window.poll_events(self.scale, &mut |event| {
-                    if !matches!(event, Event::Resize { .. }) {
-                        sink(event);
-                        count += 1;
-                    }
-                })?;
-                self.scale = backing_scale(&self.window);
-                let (width, height) = self.size();
-                if (width, height) != before {
-                    sink(Event::Resize { width, height });
-                    count += 1;
-                }
-                Ok(count)
+                Window::poll(&mut self.window, sink)
             }
         }
     }
@@ -473,19 +586,27 @@ mod imp {
         view: Id,
         mode: Id,
         bitmap: Option<Bitmap>,
-        width: u32,
-        height: u32,
+        points: (u32, u32),
+        scale: f64,
         close_sent: bool,
     }
 
     pub fn open(options: WindowOptions<'_>) -> Result<MacosWindow, Error> {
-        open_view(options, c"NSImageView")
+        open_view(options, View::Bitmap)
     }
 
-    fn open_view(
-        options: WindowOptions<'_>,
-        class: &core::ffi::CStr,
-    ) -> Result<MacosWindow, Error> {
+    enum View {
+        Bitmap,
+        #[cfg(any(feature = "metal", all(cosmo, feature = "vulkan")))]
+        Layer,
+    }
+
+    #[cfg(all(cosmo, feature = "vulkan"))]
+    pub(crate) fn open_layer(options: WindowOptions<'_>) -> Result<MacosWindow, Error> {
+        open_view(options, View::Layer)
+    }
+
+    fn open_view(options: WindowOptions<'_>, kind: View) -> Result<MacosWindow, Error> {
         let rt = load_runtime().ok_or(Error::Unsupported)?;
         let _pool = rt.pool();
         if !rt.msg_bool(rt.class(c"NSThread"), c"isMainThread") {
@@ -504,6 +625,14 @@ mod imp {
             rt.send::<Policy>()(app, rt.sel(c"setActivationPolicy:"), 0);
             rt.msg_void(app, c"finishLaunching");
 
+            let (class, (w, h)) = match kind {
+                View::Bitmap => (
+                    c"NSImageView",
+                    scaled_size((w, h), rt.initial_scale().recip()),
+                ),
+                #[cfg(any(feature = "metal", all(cosmo, feature = "vulkan")))]
+                View::Layer => (c"NSView", (w, h)),
+            };
             let rect = Rect {
                 origin: Point { x: 0.0, y: 0.0 },
                 size: Size {
@@ -540,6 +669,10 @@ mod imp {
                 rt.msg_void(window, c"release");
                 return Err(Error::ConnectFailed);
             }
+            if matches!(kind, View::Bitmap) {
+                // NSImageScaleAxesIndependently maps the backing-sized bitmap to the view in points.
+                rt.msg_void_i64(view, c"setImageScaling:", 1);
+            }
             rt.msg_void_i64(view, c"setAutoresizingMask:", 2 | 16);
             rt.msg_void_id(window, c"setContentView:", view);
             rt.msg_void(view, c"release");
@@ -551,12 +684,12 @@ mod imp {
             Ok(MacosWindow {
                 mode: rt.nsstring("kCFRunLoopDefaultMode"),
                 bitmap: None,
+                scale: rt.backing_scale(window),
                 rt,
                 app,
                 window,
                 view,
-                width: w,
-                height: h,
+                points: (w, h),
                 close_sent: false,
             })
         }
@@ -694,11 +827,12 @@ mod imp {
 
     impl Window for MacosWindow {
         fn size(&self) -> (u32, u32) {
-            (self.width, self.height)
+            scaled_size(self.points, self.scale)
         }
 
         fn present(&mut self, frame: &Framebuffer<'_>) -> Result<(), Error> {
-            let (w, h) = (self.width.min(frame.width), self.height.min(frame.height));
+            let (width, height) = self.size();
+            let (w, h) = (width.min(frame.width), height.min(frame.height));
             if w == 0 || h == 0 {
                 return Ok(());
             }
@@ -754,12 +888,6 @@ mod imp {
         }
 
         fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
-            self.poll_events(1., sink)
-        }
-    }
-
-    impl MacosWindow {
-        fn poll_events(&mut self, scale: f64, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
             let _pool = self.rt.pool();
             let mut delivered = 0;
             loop {
@@ -779,7 +907,7 @@ mod imp {
                         || {
                             let loc =
                                 self.rt.send::<PointFn>()(event, self.rt.sel(c"locationInWindow"));
-                            pointer_pixels(loc.x, loc.y, self.height, scale)
+                            pointer_pixels(loc.x, loc.y, self.points.1, self.scale)
                         },
                         || self.rt.send::<F64Fn>()(event, self.rt.sel(c"scrollingDeltaY")) as i32,
                     )
@@ -797,23 +925,16 @@ mod imp {
                 sink(Event::Close);
                 delivered += 1;
             }
-            // Resize: compare content size with what we last reported.
-            type FrameFn = unsafe extern "C" fn(Id, Sel) -> Rect;
-            // NSRect uses the hidden structure return pointer on x86-64.
-            #[cfg(target_arch = "x86_64")]
-            let frame_fn: FrameFn = unsafe { core::mem::transmute(self.rt.msg_stret) };
-            #[cfg(not(target_arch = "x86_64"))]
-            let frame_fn: FrameFn = unsafe { self.rt.send() };
-            let frame = unsafe { frame_fn(self.view, self.rt.sel(c"frame")) };
-            let (w, h) = (frame.size.width as u32, frame.size.height as u32);
-            if w > 0 && h > 0 && (w != self.width || h != self.height) {
-                self.width = w;
-                self.height = h;
-                sink(Event::Resize {
-                    width: w,
-                    height: h,
-                });
-                delivered += 1;
+            let before = self.size();
+            let size = self.rt.frame(self.view).size;
+            if size.width > 0. && size.height > 0. {
+                self.points = (size.width.round() as u32, size.height.round() as u32);
+                self.scale = self.rt.backing_scale(self.window);
+                let (width, height) = self.size();
+                if before != (width, height) {
+                    sink(Event::Resize { width, height });
+                    delivered += 1;
+                }
             }
             Ok(delivered)
         }
@@ -822,6 +943,8 @@ mod imp {
 
 #[cfg(all(feature = "std", any(target_os = "macos", cosmo)))]
 pub use imp::MacosWindow;
+#[cfg(all(cosmo, feature = "vulkan"))]
+pub(crate) use imp::open_layer;
 #[cfg(all(feature = "metal", any(target_os = "macos", cosmo)))]
 pub use imp::{MetalWindow, open_metal};
 
@@ -854,6 +977,26 @@ pub fn open(_options: WindowOptions<'_>) -> Result<MacosWindow, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_display_and_backing_scale_are_independent() {
+        let requested = (960, 600);
+        for (points, pixels, backing, logical, drawable) in [
+            ((1707., 1067.), (2561, 1601), 2., (640, 400), (1280, 800)),
+            ((1067., 1707.), (2561, 1601), 2., (640, 400), (1280, 800)),
+            ((2048., 1280.), (2560, 1600), 2., (768, 480), (1536, 960)),
+            ((1280., 800.), (2560, 1600), 2., (480, 300), (960, 600)),
+            ((1920., 1080.), (1920, 1080), 1., (960, 600), (960, 600)),
+        ] {
+            let scale = display_scale(points, pixels, backing);
+            assert_eq!(scaled_size(requested, scale.recip()), logical);
+            assert_eq!(scaled_size(logical, backing), drawable);
+        }
+        assert_eq!(display_scale((0., 0.), (2560, 1600), 2.), 2.);
+        assert_eq!(display_scale((1280., 800.), (0, 0), 2.), 2.);
+        assert_eq!(display_scale((f64::NAN, 800.), (2560, 1600), 2.), 2.);
+        assert_eq!(scaled_size((1, 1), 0.25), (1, 1));
+    }
 
     #[test]
     fn pointer_positions_keep_subpoint_precision_until_scaled() {

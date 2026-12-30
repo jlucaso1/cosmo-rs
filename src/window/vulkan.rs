@@ -287,7 +287,7 @@ pub fn open(options: WindowOptions<'_>) -> Result<VulkanWindow, Error> {
             })
         }
         Os::MacOs => {
-            let window = super::macos::open(options)?;
+            let window = super::macos::open_layer(options)?;
             let layer = window.metal_layer()?;
             let instance = Instance::open(c"VK_EXT_metal_surface")?;
             let destroy = instance.resolve(c"vkDestroySurfaceKHR")?;
