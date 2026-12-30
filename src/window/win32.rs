@@ -90,13 +90,17 @@ mod imp {
     use super::*;
     use core::ffi::c_void;
     use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::sync::OnceLock;
 
     type Hwnd = *mut c_void;
+
+    type WndProc = DefWindowProcW;
 
     #[repr(C)]
     struct WndClassW {
         style: u32,
-        wnd_proc: Option<DefWindowProcW>,
+        wnd_proc: WndProc,
         cls_extra: i32,
         wnd_extra: i32,
         instance: *mut c_void,
@@ -235,29 +239,45 @@ mod imp {
         handle_message(hwnd, message, w, l)
     }
 
+    static API: OnceLock<Option<Api>> = OnceLock::new();
+    static CLASS: OnceLock<u16> = OnceLock::new();
+
     thread_local! {
-        static QUEUE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
-        static DEF_PROC: RefCell<Option<DefWindowProcW>> =
-            const { RefCell::new(None) };
+        static QUEUES: RefCell<BTreeMap<Hwnd, Vec<Event>>> = const { RefCell::new(BTreeMap::new()) };
     }
 
     fn handle_message(hwnd: Hwnd, message: u32, w: usize, l: isize) -> isize {
-        if let Some(ev) = translate(message, w, l) {
-            QUEUE.with(|q| q.borrow_mut().push(ev));
-        }
+        const WM_NCCREATE: u32 = 0x0081;
+        const WM_NCDESTROY: u32 = 0x0082;
+        // Creation sends messages before CreateWindowExW returns. NCDESTROY
+        // also runs when creation fails after NCCREATE.
+        QUEUES.with_borrow_mut(|queues| match message {
+            WM_NCCREATE => {
+                queues.insert(hwnd, Vec::new());
+            }
+            WM_NCDESTROY => {
+                queues.remove(&hwnd);
+            }
+            _ => {
+                if let Some(event) = translate(message, w, l)
+                    && let Some(queue) = queues.get_mut(&hwnd)
+                {
+                    queue.push(event);
+                }
+            }
+        });
         if message == msg::CLOSE {
-            return 0; // keep the window; the app decides on Event::Close
+            return 0;
         }
-        let def = DEF_PROC.with(|d| *d.borrow());
-        match def {
-            // SAFETY: def is DefWindowProcW from the loaded Api table.
-            Some(f) => unsafe { f(hwnd, message, w, l) },
-            None => 0,
-        }
+        // DefWindowProcW can synchronously reenter this callback.
+        let Some(Some(api)) = API.get() else {
+            return 0;
+        };
+        unsafe { (api.def_window_proc)(hwnd, message, w, l) }
     }
 
     pub struct Win32Window {
-        api: Api,
+        api: &'static Api,
         hwnd: Hwnd,
         width: u32,
         height: u32,
@@ -268,36 +288,51 @@ mod imp {
     }
 
     pub fn open(options: WindowOptions<'_>) -> Result<Win32Window, Error> {
-        let api = load_api().ok_or(Error::Unsupported)?;
-        DEF_PROC.with(|d| *d.borrow_mut() = Some(api.def_window_proc));
-        let class = wide("cosmo-window");
+        if !crate::os::Os::current().is_windows() {
+            return Err(Error::Unsupported);
+        }
+        let api = API
+            .get_or_init(load_api)
+            .as_ref()
+            .ok_or(Error::Unsupported)?;
+        let width = i32::try_from(options.width.max(1)).map_err(|_| Error::ConnectFailed)?;
+        let height = i32::try_from(options.height.max(1)).map_err(|_| Error::ConnectFailed)?;
         let title = wide(options.title);
-        // SAFETY: all pointers are valid for the calls; class/title are
-        // NUL-terminated UTF-16 kept alive across creation.
+        // SAFETY: RegisterClassW copies the class name. The class and its
+        // callback remain registered for the lifetime of the process.
         unsafe {
             let instance = (api.get_module_handle)(core::ptr::null());
-            let wc = WndClassW {
-                style: 0x0003, // CS_HREDRAW | CS_VREDRAW
-                wnd_proc: Some(wnd_proc),
-                cls_extra: 0,
-                wnd_extra: 0,
-                instance,
-                icon: core::ptr::null_mut(),
-                cursor: (api.load_cursor)(core::ptr::null_mut(), 32512usize as *const u16),
-                background: core::ptr::null_mut(),
-                menu_name: core::ptr::null(),
-                class_name: class.as_ptr(),
-            };
-            (api.register_class)(&wc);
+            if instance.is_null() {
+                return Err(Error::ConnectFailed);
+            }
+            let atom = *CLASS.get_or_init(|| {
+                let class = wide("cosmo-window");
+                let wc = WndClassW {
+                    style: 0x0003, // CS_HREDRAW | CS_VREDRAW
+                    wnd_proc,
+                    cls_extra: 0,
+                    wnd_extra: 0,
+                    instance,
+                    icon: core::ptr::null_mut(),
+                    cursor: (api.load_cursor)(core::ptr::null_mut(), 32512usize as *const u16),
+                    background: core::ptr::null_mut(),
+                    menu_name: core::ptr::null(),
+                    class_name: class.as_ptr(),
+                };
+                (api.register_class)(&wc)
+            });
+            if atom == 0 {
+                return Err(Error::ConnectFailed);
+            }
             let hwnd = (api.create_window)(
                 0,
-                class.as_ptr(),
+                usize::from(atom) as *const u16, // MAKEINTATOM
                 title.as_ptr(),
                 0x00CF_0000 | 0x1000_0000, // WS_OVERLAPPEDWINDOW | WS_VISIBLE
                 i32::MIN,                  // CW_USEDEFAULT
                 i32::MIN,
-                options.width.max(1) as i32,
-                options.height.max(1) as i32,
+                width,
+                height,
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
                 instance,
@@ -309,8 +344,8 @@ mod imp {
             Ok(Win32Window {
                 api,
                 hwnd,
-                width: options.width.max(1),
-                height: options.height.max(1),
+                width: width as u32,
+                height: height as u32,
             })
         }
     }
@@ -392,11 +427,22 @@ mod imp {
                     private: 0,
                 };
                 while (self.api.peek_message)(&mut m, core::ptr::null_mut(), 0, 0, 1) != 0 {
+                    const WM_QUIT: u32 = 0x0012;
+                    if m.message == WM_QUIT {
+                        QUEUES.with_borrow_mut(|queues| {
+                            for queue in queues.values_mut() {
+                                queue.push(Event::Close);
+                            }
+                        });
+                        break;
+                    }
                     (self.api.translate_message)(&m);
                     (self.api.dispatch_message)(&m);
                 }
             }
-            let events: Vec<Event> = QUEUE.with(|q| core::mem::take(&mut *q.borrow_mut()));
+            let events = QUEUES
+                .with_borrow_mut(|queues| queues.get_mut(&self.hwnd).map(core::mem::take))
+                .ok_or(Error::Closed)?;
             let mut delivered = 0;
             for ev in events {
                 if let Event::Resize { width, height } = ev
@@ -453,6 +499,25 @@ pub fn open(_options: WindowOptions<'_>) -> Result<Win32Window, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a Windows desktop"]
+    fn windows_keep_separate_event_queues() {
+        let mut first = open(WindowOptions::default()).unwrap();
+        let mut second = open(WindowOptions::default()).unwrap();
+        first.poll(&mut |_| {}).unwrap();
+        drop(first);
+
+        let mut resized = false;
+        second
+            .poll(&mut |event| {
+                assert_ne!(event, Event::Close);
+                resized |= matches!(event, Event::Resize { .. });
+            })
+            .unwrap();
+        assert!(resized);
+    }
 
     #[test]
     fn translate_size_and_key() {

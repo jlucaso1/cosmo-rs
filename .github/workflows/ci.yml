@@ -52,6 +52,9 @@ jobs:
           COSMO_EXPECT_OS: ${{ matrix.expect_os }}
           COSMO_OPEN_WINDOW: "1"
         run: cargo run --example hello --features window,x11,wayland,win32,macos
+      - name: Check Win32 event routing across windows
+        if: matrix.os == 'windows-latest'
+        run: cargo test --all-features windows_keep_separate_event_queues -- --ignored
       - name: Run hello opening a real X11 window under Xvfb
         if: matrix.os == 'ubuntu-latest'
         env:
