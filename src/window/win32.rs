@@ -85,6 +85,32 @@ pub fn translate(message: u32, wparam: usize, lparam: isize) -> Option<Event> {
     }
 }
 
+#[cfg(all(feature = "std", any(windows, cosmo, test)))]
+fn dib_pixels(
+    pixels: &[u32],
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> Option<std::borrow::Cow<'_, [u32]>> {
+    use std::borrow::Cow;
+    let (w, h, stride) = (width as usize, height as usize, stride as usize);
+    if w == 0 || h == 0 || stride < w {
+        return None;
+    }
+    let end = (h - 1).checked_mul(stride)?.checked_add(w)?;
+    let pixels = pixels.get(..end)?;
+    // Little-endian ARGB already has BI_RGB byte order. GDI infers the
+    // stride from the header, so only padded or cropped rows need packing.
+    if stride == w {
+        return Some(Cow::Borrowed(pixels));
+    }
+    let mut packed = Vec::with_capacity(w * h);
+    for row in pixels.chunks(stride) {
+        packed.extend_from_slice(&row[..w]);
+    }
+    Some(Cow::Owned(packed))
+}
+
 #[cfg(all(feature = "std", any(windows, cosmo)))]
 mod imp {
     use super::*;
@@ -360,20 +386,7 @@ mod imp {
             if w == 0 || h == 0 {
                 return Ok(());
             }
-            // Repack to tight BGRA rows for StretchDIBits (top-down).
-            let mut bits = Vec::with_capacity((w * h * 4) as usize);
-            for y in 0..h as usize {
-                let start = y * frame.stride as usize;
-                for x in 0..w as usize {
-                    let px = frame.pixels.get(start + x).copied().unwrap_or(0);
-                    bits.extend_from_slice(&[
-                        px as u8,
-                        (px >> 8) as u8,
-                        (px >> 16) as u8,
-                        (px >> 24) as u8,
-                    ]);
-                }
-            }
+            let bits = dib_pixels(frame.pixels, w, h, frame.stride).ok_or(Error::ConnectFailed)?;
             let info = BitmapInfoHeader {
                 size: core::mem::size_of::<BitmapInfoHeader>() as u32,
                 width: w as i32,
@@ -393,7 +406,7 @@ mod imp {
                 if dc.is_null() {
                     return Err(Error::Closed);
                 }
-                (self.api.stretch_dibits)(
+                let copied = (self.api.stretch_dibits)(
                     dc,
                     0,
                     0,
@@ -408,7 +421,11 @@ mod imp {
                     0,
                     0x00CC_0020, // SRCCOPY
                 );
-                (self.api.release_dc)(self.hwnd, dc);
+                let released = (self.api.release_dc)(self.hwnd, dc);
+                // A fully clipped window can copy zero lines.
+                if copied == -1 || released == 0 {
+                    return Err(Error::Closed);
+                }
             }
             Ok(())
         }
@@ -499,6 +516,18 @@ pub fn open(_options: WindowOptions<'_>) -> Result<Win32Window, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn dib_checks_the_last_row_and_skips_padding() {
+        let pixels = [1, 2, 0, 3, 4];
+        let tight = dib_pixels(&pixels, 2, 2, 2).unwrap();
+        assert_eq!(tight.as_ptr(), pixels.as_ptr());
+        assert_eq!(&*dib_pixels(&pixels, 2, 2, 3).unwrap(), &[1, 2, 3, 4]);
+        assert!(dib_pixels(&pixels[..4], 2, 2, 3).is_none());
+        assert!(dib_pixels(&pixels, 2, 2, 1).is_none());
+        assert!(dib_pixels(&pixels, 1, u32::MAX, u32::MAX).is_none());
+    }
 
     #[cfg(windows)]
     #[test]
