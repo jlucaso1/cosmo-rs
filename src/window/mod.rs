@@ -9,8 +9,40 @@
 //!   `cosmo_dlopen` inside an APE, linked directly in a native build.
 //!
 //! CPU renderers write pixels and call [`Window::present`]. The optional
-//! Vulkan path owns the instance and surface and leaves drawing to the caller.
+//! GPU paths own the native surface and leave drawing to the caller.
 
+#[cfg(any(feature = "metal", all(cosmo, feature = "vulkan")))]
+pub mod gpu {
+    use super::{Error, Event, Window};
+    // A Window vtable would keep every CPU presenter and its dependencies
+    // linked into an executable that only presents through a GPU surface.
+    /// Event and drawable state shared by GPU-backed windows.
+    pub trait Events {
+        /// Backing pixels per logical point.
+        fn scale_factor(&self) -> f64 {
+            1.0
+        }
+        fn wait(&mut self) -> Result<(), Error>;
+        fn suspended(&self) -> bool;
+        fn size(&self) -> (u32, u32);
+        fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error>;
+    }
+
+    impl<W: Window> Events for W {
+        fn wait(&mut self) -> Result<(), Error> {
+            Window::wait(self)
+        }
+        fn suspended(&self) -> bool {
+            Window::suspended(self)
+        }
+        fn size(&self) -> (u32, u32) {
+            Window::size(self)
+        }
+        fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
+            Window::poll(self, sink)
+        }
+    }
+}
 #[cfg(feature = "macos")]
 pub mod macos;
 #[cfg(all(cosmo, feature = "vulkan"))]

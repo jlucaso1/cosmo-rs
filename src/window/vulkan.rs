@@ -1,6 +1,6 @@
 //! Vulkan instance and surface ownership for portable executables.
 
-use super::{Error, Event, Window, WindowOptions};
+use super::{Error, Event, WindowOptions, gpu::Events};
 use crate::{os::Os, sys};
 use core::ffi::{CStr, c_char, c_void};
 use core::ptr::{null, null_mut};
@@ -225,30 +225,6 @@ impl Drop for Xcb {
     }
 }
 
-// A Window vtable would keep every CPU presenter and its dependencies
-// linked into an executable that only presents through Vulkan.
-trait Events {
-    fn wait(&mut self) -> Result<(), Error>;
-    fn suspended(&self) -> bool;
-    fn size(&self) -> (u32, u32);
-    fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error>;
-}
-
-impl<W: Window> Events for W {
-    fn wait(&mut self) -> Result<(), Error> {
-        Window::wait(self)
-    }
-    fn suspended(&self) -> bool {
-        Window::suspended(self)
-    }
-    fn size(&self) -> (u32, u32) {
-        Window::size(self)
-    }
-    fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
-        Window::poll(self, sink)
-    }
-}
-
 /// The renderer must drop its swapchain and logical device before this window.
 pub struct VulkanWindow {
     surface: Handle,
@@ -259,6 +235,10 @@ pub struct VulkanWindow {
 }
 
 impl VulkanWindow {
+    pub fn events(&mut self) -> &mut dyn Events {
+        self.window.as_mut()
+    }
+
     pub fn wait(&mut self) -> Result<(), Error> {
         self.window.wait()
     }

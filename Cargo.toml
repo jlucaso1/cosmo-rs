@@ -22,6 +22,7 @@ x11 = ["window"]
 wayland = ["window"]
 win32 = ["window"]
 macos = ["window"]
+metal = ["std", "macos"]
 
 [dependencies]
 

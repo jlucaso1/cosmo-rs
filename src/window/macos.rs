@@ -136,6 +136,14 @@ fn read_event(
 }
 
 #[cfg(any(test, all(feature = "std", any(target_os = "macos", cosmo))))]
+fn pointer_pixels(x: f64, y: f64, height: u32, scale: f64) -> (i32, i32) {
+    (
+        (x * scale).floor() as i32,
+        ((f64::from(height) - y) * scale).floor() as i32,
+    )
+}
+
+#[cfg(any(test, all(feature = "std", any(target_os = "macos", cosmo))))]
 fn copy_rgba(dst: &mut [u32], src: &[u32]) {
     for (out, pixel) in dst.iter_mut().zip(src) {
         let [a, r, g, b] = pixel.to_be_bytes();
@@ -147,6 +155,14 @@ fn copy_rgba(dst: &mut [u32], src: &[u32]) {
 mod imp {
     use super::*;
     use core::ffi::c_void;
+
+    // Darwin defines BOOL as C bool on arm64 and signed char on Intel.
+    #[cfg(target_arch = "aarch64")]
+    type ObjBool = bool;
+    #[cfg(not(target_arch = "aarch64"))]
+    type ObjBool = i8;
+    const YES: ObjBool = true as ObjBool;
+    const NO: ObjBool = false as ObjBool;
 
     type Id = *mut c_void;
     type Sel = *mut c_void;
@@ -303,9 +319,9 @@ mod imp {
             unsafe { self.send::<F>()(recv, self.sel(sel), arg) }
         }
         fn msg_bool(&self, recv: Id, sel: &core::ffi::CStr) -> bool {
-            type F = unsafe extern "C" fn(Id, Sel) -> i8;
+            type F = unsafe extern "C" fn(Id, Sel) -> ObjBool;
             // SAFETY: methods called through here return BOOL.
-            unsafe { self.send::<F>()(recv, self.sel(sel)) != 0 }
+            unsafe { self.send::<F>()(recv, self.sel(sel)) != NO }
         }
         fn nsstring(&self, s: &str) -> Id {
             let cls = self.class(c"NSString");
@@ -325,6 +341,126 @@ mod imp {
         }
     }
 
+    #[cfg(feature = "metal")]
+    mod metal {
+        use super::*;
+        use crate::window::gpu::Events;
+        use core::ffi::CStr;
+
+        /// An AppKit window with a view-owned CAMetalLayer on the main thread.
+        pub struct MetalWindow {
+            window: MacosWindow,
+            layer: Id,
+            scale: f64,
+            #[cfg(cosmo)]
+            libraries: [Id; 2],
+        }
+
+        /// Open on the main thread. The surface is exclusive to one renderer.
+        pub fn open_metal(options: WindowOptions<'_>) -> Result<MetalWindow, Error> {
+            if crate::os::Os::current() != crate::os::Os::MacOs {
+                return Err(Error::Unsupported);
+            }
+            #[cfg(cosmo)]
+            let libraries = {
+                let handles = [
+                    crate::sys::dlopen(c"/usr/lib/libobjc.A.dylib"),
+                    crate::sys::dlopen(c"/System/Library/Frameworks/Metal.framework/Metal"),
+                ];
+                if handles.iter().any(|h| h.is_null()) {
+                    return Err(Error::Unsupported);
+                }
+                handles
+            };
+            let window = open_view(options, c"NSView")?;
+            let layer = window.metal_layer()?;
+            let scale = backing_scale(&window);
+            Ok(MetalWindow {
+                window,
+                layer,
+                scale,
+                #[cfg(cosmo)]
+                libraries,
+            })
+        }
+
+        fn backing_scale(window: &MacosWindow) -> f64 {
+            type Scale = unsafe extern "C" fn(Id, Sel) -> f64;
+            let rt = &window.rt;
+            let scale = unsafe { rt.send::<Scale>()(window.window, rt.sel(c"backingScaleFactor")) };
+            if scale.is_finite() && scale > 0. {
+                scale
+            } else {
+                1.
+            }
+        }
+
+        impl MetalWindow {
+            /// Borrow the CAMetalLayer. Drop its renderer before this window.
+            pub fn layer(&self) -> Id {
+                self.layer
+            }
+
+            /// Resolve process-lifetime Objective-C and Metal entry points.
+            pub fn resolve(&self, name: &CStr) -> Id {
+                #[cfg(cosmo)]
+                for &library in &self.libraries {
+                    let symbol = unsafe { crate::sys::dlsym(library, name) };
+                    if !symbol.is_null() {
+                        return symbol;
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    #[link(name = "Metal", kind = "framework")]
+                    unsafe extern "C" {
+                        fn dlsym(handle: Id, name: *const core::ffi::c_char) -> Id;
+                    }
+                    // Darwin's RTLD_DEFAULT searches the linked frameworks.
+                    unsafe { dlsym((-2isize) as Id, name.as_ptr()) }
+                }
+                #[cfg(not(target_os = "macos"))]
+                core::ptr::null_mut()
+            }
+        }
+
+        impl Events for MetalWindow {
+            fn scale_factor(&self) -> f64 {
+                self.scale
+            }
+            fn size(&self) -> (u32, u32) {
+                let (w, h) = Window::size(&self.window);
+                let pixels = |value| (f64::from(value) * self.scale).round() as u32;
+                (pixels(w), pixels(h))
+            }
+            fn wait(&mut self) -> Result<(), Error> {
+                Window::wait(&mut self.window)
+            }
+            fn suspended(&self) -> bool {
+                Window::suspended(&self.window)
+            }
+            fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
+                let before = self.size();
+                let mut count = 0;
+                self.window.poll_events(self.scale, &mut |event| {
+                    if !matches!(event, Event::Resize { .. }) {
+                        sink(event);
+                        count += 1;
+                    }
+                })?;
+                self.scale = backing_scale(&self.window);
+                let (width, height) = self.size();
+                if (width, height) != before {
+                    sink(Event::Resize { width, height });
+                    count += 1;
+                }
+                Ok(count)
+            }
+        }
+    }
+    #[cfg(feature = "metal")]
+    pub use metal::{MetalWindow, open_metal};
+
     struct Bitmap {
         size: (u32, u32),
         rep: Id,
@@ -334,7 +470,7 @@ mod imp {
         rt: Runtime,
         app: Id,
         window: Id,
-        image_view: Id,
+        view: Id,
         mode: Id,
         bitmap: Option<Bitmap>,
         width: u32,
@@ -343,8 +479,18 @@ mod imp {
     }
 
     pub fn open(options: WindowOptions<'_>) -> Result<MacosWindow, Error> {
+        open_view(options, c"NSImageView")
+    }
+
+    fn open_view(
+        options: WindowOptions<'_>,
+        class: &core::ffi::CStr,
+    ) -> Result<MacosWindow, Error> {
         let rt = load_runtime().ok_or(Error::Unsupported)?;
         let _pool = rt.pool();
+        if !rt.msg_bool(rt.class(c"NSThread"), c"isMainThread") {
+            return Err(Error::ConnectFailed);
+        }
         let (w, h) = (options.width.max(1), options.height.max(1));
         // SAFETY: every send below matches the AppKit method signature;
         // objects are retained by the app/window hierarchy.
@@ -354,7 +500,7 @@ mod imp {
                 return Err(Error::ConnectFailed);
             }
             let app = rt.msg_id(app_cls, c"sharedApplication");
-            type Policy = unsafe extern "C" fn(Id, Sel, i64) -> i8;
+            type Policy = unsafe extern "C" fn(Id, Sel, i64) -> ObjBool;
             rt.send::<Policy>()(app, rt.sel(c"setActivationPolicy:"), 0);
             rt.msg_void(app, c"finishLaunching");
 
@@ -367,26 +513,26 @@ mod imp {
             };
             let win_cls = rt.class(c"NSWindow");
             let window = rt.msg_id(win_cls, c"alloc");
-            type InitWin = unsafe extern "C" fn(Id, Sel, Rect, u64, u64, i8) -> Id;
+            type InitWin = unsafe extern "C" fn(Id, Sel, Rect, u64, u64, ObjBool) -> Id;
             let window = rt.send::<InitWin>()(
                 window,
                 rt.sel(c"initWithContentRect:styleMask:backing:defer:"),
                 rect,
                 1 | 2 | 8, // titled | closable | resizable
                 2,         // NSBackingStoreBuffered
-                0,
+                NO,
             );
             if window.is_null() {
                 return Err(Error::ConnectFailed);
             }
-            type SetBool = unsafe extern "C" fn(Id, Sel, i8);
-            rt.send::<SetBool>()(window, rt.sel(c"setReleasedWhenClosed:"), 0);
+            type SetBool = unsafe extern "C" fn(Id, Sel, ObjBool);
+            rt.send::<SetBool>()(window, rt.sel(c"setReleasedWhenClosed:"), NO);
             let title = rt.nsstring(options.title);
             rt.msg_void_id(window, c"setTitle:", title);
             rt.msg_void(title, c"release");
-            rt.send::<SetBool>()(window, rt.sel(c"setAcceptsMouseMovedEvents:"), 1);
+            rt.send::<SetBool>()(window, rt.sel(c"setAcceptsMouseMovedEvents:"), YES);
 
-            let view_cls = rt.class(c"NSImageView");
+            let view_cls = rt.class(class);
             let view = rt.msg_id(view_cls, c"alloc");
             type InitView = unsafe extern "C" fn(Id, Sel, Rect) -> Id;
             let view = rt.send::<InitView>()(view, rt.sel(c"initWithFrame:"), rect);
@@ -394,12 +540,13 @@ mod imp {
                 rt.msg_void(window, c"release");
                 return Err(Error::ConnectFailed);
             }
+            rt.msg_void_i64(view, c"setAutoresizingMask:", 2 | 16);
             rt.msg_void_id(window, c"setContentView:", view);
             rt.msg_void(view, c"release");
             rt.msg_void(window, c"center");
             rt.msg_void_id(window, c"orderFront:", core::ptr::null_mut());
             rt.msg_void(window, c"makeKeyWindow");
-            rt.send::<SetBool>()(app, rt.sel(c"activateIgnoringOtherApps:"), 1);
+            rt.send::<SetBool>()(app, rt.sel(c"activateIgnoringOtherApps:"), YES);
 
             Ok(MacosWindow {
                 mode: rt.nsstring("kCFRunLoopDefaultMode"),
@@ -407,7 +554,7 @@ mod imp {
                 rt,
                 app,
                 window,
-                image_view: view,
+                view,
                 width: w,
                 height: h,
                 close_sent: false,
@@ -416,9 +563,13 @@ mod imp {
     }
 
     impl MacosWindow {
-        #[cfg(all(cosmo, feature = "vulkan"))]
+        #[cfg(any(feature = "metal", all(cosmo, feature = "vulkan")))]
         pub(crate) fn metal_layer(&self) -> Result<Id, Error> {
             let _pool = self.rt.pool();
+            #[cfg(target_os = "macos")]
+            #[link(name = "QuartzCore", kind = "framework")]
+            unsafe extern "C" {}
+            #[cfg(cosmo)]
             if crate::sys::dlopen(c"/System/Library/Frameworks/QuartzCore.framework/QuartzCore")
                 .is_null()
             {
@@ -428,13 +579,16 @@ mod imp {
             if layer.is_null() {
                 return Err(Error::Unsupported);
             }
-            self.rt.msg_void_id(self.image_view, c"setLayer:", layer);
+            self.rt.msg_void_id(self.view, c"setLayer:", layer);
             unsafe {
-                self.rt.send::<unsafe extern "C" fn(Id, Sel, i8)>()(
-                    self.image_view,
+                self.rt.send::<unsafe extern "C" fn(Id, Sel, ObjBool)>()(
+                    self.view,
                     self.rt.sel(c"setWantsLayer:"),
-                    1,
+                    YES,
                 );
+            }
+            if self.rt.msg_id(self.view, c"layer") != layer {
+                return Err(Error::ConnectFailed);
             }
             Ok(layer)
         }
@@ -451,8 +605,8 @@ mod imp {
                     i64,
                     i64,
                     i64,
-                    i8,
-                    i8,
+                    ObjBool,
+                    ObjBool,
                     Id,
                     usize,
                     i64,
@@ -469,8 +623,8 @@ mod imp {
                     h as i64,
                     8,
                     4,
-                    1,
-                    0,
+                    YES,
+                    NO,
                     space,
                     0, // 8-bit RGBA samples in component order
                     i64::from(w)*4,
@@ -497,7 +651,7 @@ mod imp {
                 }
                 self.rt.msg_void_i64(image, c"setCacheMode:", 3); // NSImageCacheNever
                 self.rt.msg_void_id(image, c"addRepresentation:", rep);
-                self.rt.msg_void_id(self.image_view, c"setImage:", image);
+                self.rt.msg_void_id(self.view, c"setImage:", image);
                 self.rt.msg_void(image, c"release");
                 if let Some(old) = self.bitmap.replace(Bitmap { size: (w, h), rep }) {
                     self.rt.msg_void(old.rep, c"release");
@@ -514,14 +668,16 @@ mod imp {
                 self.rt.msg_void(bitmap.rep, c"release");
             }
             self.rt.msg_void(self.mode, c"release");
-            self.rt.msg_void(self.window, c"close");
+            if !self.close_sent {
+                self.rt.msg_void(self.window, c"close");
+            }
             self.rt.msg_void(self.window, c"release");
         }
     }
 
     impl MacosWindow {
-        fn next_event(&self, until: Id, dequeue: i8) -> Id {
-            type NextEvent = unsafe extern "C" fn(Id, Sel, u64, Id, Id, i8) -> Id;
+        fn next_event(&self, until: Id, dequeue: ObjBool) -> Id {
+            type NextEvent = unsafe extern "C" fn(Id, Sel, u64, Id, Id, ObjBool) -> Id;
             unsafe {
                 self.rt.send::<NextEvent>()(
                     self.app,
@@ -578,29 +734,36 @@ mod imp {
                             .ok_or(Error::ConnectFailed)?,
                     );
                 }
-                type SetBool = unsafe extern "C" fn(Id, Sel, i8);
-                self.rt.send::<SetBool>()(self.image_view, self.rt.sel(c"setNeedsDisplay:"), 1);
-                self.rt.msg_void(self.image_view, c"displayIfNeeded");
+                type SetBool = unsafe extern "C" fn(Id, Sel, ObjBool);
+                self.rt.send::<SetBool>()(self.view, self.rt.sel(c"setNeedsDisplay:"), YES);
+                self.rt.msg_void(self.view, c"displayIfNeeded");
             }
             Ok(())
         }
 
         fn suspended(&self) -> bool {
             self.rt.msg_bool(self.window, c"isMiniaturized")
+                || self.rt.msg_bool(self.app, c"isHidden")
         }
 
         fn wait(&mut self) -> Result<(), Error> {
             let _pool = self.rt.pool();
             let date = self.rt.msg_id(self.rt.class(c"NSDate"), c"distantFuture");
-            self.next_event(date, 0);
+            self.next_event(date, NO);
             Ok(())
         }
 
         fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
+            self.poll_events(1., sink)
+        }
+    }
+
+    impl MacosWindow {
+        fn poll_events(&mut self, scale: f64, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
             let _pool = self.rt.pool();
             let mut delivered = 0;
             loop {
-                let event = self.next_event(core::ptr::null_mut(), 1);
+                let event = self.next_event(core::ptr::null_mut(), YES);
                 if event.is_null() {
                     break;
                 }
@@ -616,7 +779,7 @@ mod imp {
                         || {
                             let loc =
                                 self.rt.send::<PointFn>()(event, self.rt.sel(c"locationInWindow"));
-                            (loc.x as i32, self.height as i32 - loc.y as i32)
+                            pointer_pixels(loc.x, loc.y, self.height, scale)
                         },
                         || self.rt.send::<F64Fn>()(event, self.rt.sel(c"scrollingDeltaY")) as i32,
                     )
@@ -641,7 +804,7 @@ mod imp {
             let frame_fn: FrameFn = unsafe { core::mem::transmute(self.rt.msg_stret) };
             #[cfg(not(target_arch = "x86_64"))]
             let frame_fn: FrameFn = unsafe { self.rt.send() };
-            let frame = unsafe { frame_fn(self.image_view, self.rt.sel(c"frame")) };
+            let frame = unsafe { frame_fn(self.view, self.rt.sel(c"frame")) };
             let (w, h) = (frame.size.width as u32, frame.size.height as u32);
             if w > 0 && h > 0 && (w != self.width || h != self.height) {
                 self.width = w;
@@ -659,6 +822,8 @@ mod imp {
 
 #[cfg(all(feature = "std", any(target_os = "macos", cosmo)))]
 pub use imp::MacosWindow;
+#[cfg(all(feature = "metal", any(target_os = "macos", cosmo)))]
+pub use imp::{MetalWindow, open_metal};
 
 #[cfg(all(feature = "std", any(target_os = "macos", cosmo)))]
 pub fn open(options: WindowOptions<'_>) -> Result<MacosWindow, Error> {
@@ -689,6 +854,13 @@ pub fn open(_options: WindowOptions<'_>) -> Result<MacosWindow, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_positions_keep_subpoint_precision_until_scaled() {
+        assert_eq!(pointer_pixels(3.5, 9.5, 10, 2.), (7, 1));
+        assert_eq!(pointer_pixels(-0.5, 11., 10, 1.), (-1, -1));
+        assert_eq!(pointer_pixels(0., 10., 10, 1.), (0, 0));
+    }
 
     #[test]
     fn bitmap_samples_are_rgba_in_memory() {

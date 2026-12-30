@@ -2,8 +2,7 @@
 
 Rust abstraction over [Cosmopolitan Libc](https://github.com/jart/cosmopolitan):
 one Actually Portable Executable (APE) that runs on Linux, Windows, macOS and
-the BSDs. The CPU path uses no third-party libraries on Linux. The optional
-Vulkan path loads the host graphics stack.
+the BSDs. The CPU path uses no third-party libraries on Linux. GPU windows use the host Vulkan or Metal runtime.
 
 Consumed as a git dependency, not published on crates.io:
 
@@ -33,6 +32,8 @@ The library crate is named `cosmo`, so code writes `cosmo::os::Os::current()`.
 - CPU presentation uses a framebuffer. The optional `vulkan` feature
   exposes a host-owned instance and surface in APE builds. It never
   links a Vulkan loader or bundles a driver.
+- The optional `metal` feature exposes an AppKit window and its
+  `CAMetalLayer` to a renderer on macOS.
 
 ## Status
 
@@ -69,6 +70,17 @@ has BGRA byte order. Multiply the pixel stride by four for a byte stride.
 After a pause or when `suspended()` is true, use `wait()` before polling
 again. A wakeup can require repainting even without input. Wayland
 suspension depends on xdg-shell version 6 and compositor support.
+
+## Metal on macOS
+
+Enable `metal` and call `cosmo::window::macos::open_metal` on the main
+thread. Pass `layer()` and `resolve()` to the renderer. The window retains
+the layer. Drop the renderer and its target before releasing the window.
+
+Use `cosmo::window::gpu::Events` to poll input and read `size()` and
+`scale_factor()` after each poll. Dimensions and pointer coordinates are in
+backing pixels. Native builds link the Apple frameworks. The Apple silicon
+APE loads them at runtime. No Vulkan loader is needed for Metal.
 
 ## Vulkan in an APE
 
