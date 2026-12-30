@@ -92,12 +92,11 @@ mod imp {
     use std::cell::RefCell;
 
     type Hwnd = *mut c_void;
-    type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
 
     #[repr(C)]
     struct WndClassW {
         style: u32,
-        wnd_proc: Option<WndProc>,
+        wnd_proc: Option<DefWindowProcW>,
         cls_extra: i32,
         wnd_extra: i32,
         instance: *mut c_void,
@@ -135,156 +134,114 @@ mod imp {
         clr_important: u32,
     }
 
-    /// Function table: linked symbols natively, `cosmo_dlsym` in an APE.
-    struct Api {
-        register_class: unsafe extern "system" fn(*const WndClassW) -> u16,
-        create_window: unsafe extern "system" fn(
-            u32,
-            *const u16,
-            *const u16,
-            u32,
-            i32,
-            i32,
-            i32,
-            i32,
-            Hwnd,
-            *mut c_void,
-            *mut c_void,
-            *mut c_void,
-        ) -> Hwnd,
-        def_window_proc: unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize,
-        peek_message: unsafe extern "system" fn(*mut Msg, Hwnd, u32, u32, u32) -> i32,
-        translate_message: unsafe extern "system" fn(*const Msg) -> i32,
-        dispatch_message: unsafe extern "system" fn(*const Msg) -> isize,
-        get_dc: unsafe extern "system" fn(Hwnd) -> *mut c_void,
-        release_dc: unsafe extern "system" fn(Hwnd, *mut c_void) -> i32,
-        stretch_dibits: unsafe extern "system" fn(
-            *mut c_void,
-            i32,
-            i32,
-            i32,
-            i32,
-            i32,
-            i32,
-            i32,
-            i32,
-            *const c_void,
-            *const BitmapInfoHeader,
-            u32,
-            u32,
-        ) -> i32,
-        destroy_window: unsafe extern "system" fn(Hwnd) -> i32,
-        get_module_handle: unsafe extern "system" fn(*const u16) -> *mut c_void,
-        load_cursor: unsafe extern "system" fn(*mut c_void, *const u16) -> *mut c_void,
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        use core::mem::{offset_of, size_of};
+        assert!(size_of::<WndClassW>() == 72);
+        assert!(offset_of!(WndClassW, wnd_proc) == 8);
+        assert!(offset_of!(WndClassW, class_name) == 64);
+        assert!(size_of::<Msg>() == 48);
+        assert!(offset_of!(Msg, wparam) == 16);
+        assert!(offset_of!(Msg, pt_x) == 36);
+        assert!(size_of::<BitmapInfoHeader>() == 40);
+    };
+
+    // The APE target is Linux. On x86-64 its "system" ABI is SysV, but
+    // cosmo_dlsym returns the unwrapped address from GetProcAddress.
+    macro_rules! win32_api {
+        ($($dll:literal { $($field:ident: $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)+ })+) => {
+            $($(
+                #[cfg(all(cosmo, target_arch = "x86_64", not(windows)))]
+                type $name = unsafe extern "win64" fn($($ty),*) -> $ret;
+                #[cfg(not(all(cosmo, target_arch = "x86_64", not(windows))))]
+                type $name = unsafe extern "system" fn($($ty),*) -> $ret;
+            )+)+
+
+            struct Api {
+                $($($field: $name,)+)+
+            }
+
+            #[cfg(windows)]
+            fn load_api() -> Option<Api> {
+                $(
+                    #[link(name = $dll)]
+                    unsafe extern "system" {
+                        $(fn $name($($arg: $ty),*) -> $ret;)+
+                    }
+                )+
+                Some(Api { $($($field: $name,)+)+ })
+            }
+
+            #[cfg(not(windows))]
+            fn load_api() -> Option<Api> {
+                use core::ffi::CStr;
+                $(
+                    let dll = crate::sys::dlopen(CStr::from_bytes_with_nul(
+                        concat!($dll, ".dll\0").as_bytes()
+                    ).ok()?);
+                    if dll.is_null() {
+                        return None;
+                    }
+                    $(
+                        let name = CStr::from_bytes_with_nul(
+                            concat!(stringify!($name), "\0").as_bytes()
+                        ).ok()?;
+                        // SAFETY: Each export shares its signature with the native
+                        // declaration. The DLL stays loaded for the process lifetime.
+                        let ptr = unsafe { crate::sys::dlsym(dll, name) };
+                        if ptr.is_null() {
+                            return None;
+                        }
+                        let $field = unsafe { core::mem::transmute::<*mut c_void, $name>(ptr) };
+                    )+
+                )+
+                Some(Api { $($($field,)+)+ })
+            }
+        };
     }
 
-    #[cfg(windows)]
-    fn load_api() -> Option<Api> {
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn RegisterClassW(c: *const WndClassW) -> u16;
-            fn CreateWindowExW(
-                ex: u32,
-                class: *const u16,
-                title: *const u16,
-                style: u32,
-                x: i32,
-                y: i32,
-                w: i32,
-                h: i32,
-                parent: Hwnd,
-                menu: *mut c_void,
-                inst: *mut c_void,
-                param: *mut c_void,
-            ) -> Hwnd;
-            fn DefWindowProcW(h: Hwnd, m: u32, w: usize, l: isize) -> isize;
-            fn PeekMessageW(m: *mut Msg, h: Hwnd, min: u32, max: u32, remove: u32) -> i32;
-            fn TranslateMessage(m: *const Msg) -> i32;
-            fn DispatchMessageW(m: *const Msg) -> isize;
-            fn GetDC(h: Hwnd) -> *mut c_void;
-            fn ReleaseDC(h: Hwnd, dc: *mut c_void) -> i32;
-            fn DestroyWindow(h: Hwnd) -> i32;
-            fn LoadCursorW(inst: *mut c_void, name: *const u16) -> *mut c_void;
+    win32_api! {
+        "user32" {
+            register_class: RegisterClassW(class: *const WndClassW) -> u16;
+            create_window: CreateWindowExW(ex: u32, class: *const u16, title: *const u16,
+                style: u32, x: i32, y: i32, w: i32, h: i32, parent: Hwnd,
+                menu: *mut c_void, inst: *mut c_void, param: *mut c_void) -> Hwnd;
+            def_window_proc: DefWindowProcW(h: Hwnd, m: u32, w: usize, l: isize) -> isize;
+            peek_message: PeekMessageW(m: *mut Msg, h: Hwnd, min: u32, max: u32, remove: u32) -> i32;
+            translate_message: TranslateMessage(m: *const Msg) -> i32;
+            dispatch_message: DispatchMessageW(m: *const Msg) -> isize;
+            get_dc: GetDC(h: Hwnd) -> *mut c_void;
+            release_dc: ReleaseDC(h: Hwnd, dc: *mut c_void) -> i32;
+            destroy_window: DestroyWindow(h: Hwnd) -> i32;
+            load_cursor: LoadCursorW(inst: *mut c_void, name: *const u16) -> *mut c_void;
         }
-        #[link(name = "gdi32")]
-        unsafe extern "system" {
-            fn StretchDIBits(
-                dc: *mut c_void,
-                dx: i32,
-                dy: i32,
-                dw: i32,
-                dh: i32,
-                sx: i32,
-                sy: i32,
-                sw: i32,
-                sh: i32,
-                bits: *const c_void,
-                info: *const BitmapInfoHeader,
-                usage: u32,
-                rop: u32,
-            ) -> i32;
+        "gdi32" {
+            stretch_dibits: StretchDIBits(dc: *mut c_void, dx: i32, dy: i32, dw: i32, dh: i32,
+                sx: i32, sy: i32, sw: i32, sh: i32, bits: *const c_void,
+                info: *const BitmapInfoHeader, usage: u32, rop: u32) -> i32;
         }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        "kernel32" {
+            get_module_handle: GetModuleHandleW(name: *const u16) -> *mut c_void;
         }
-        Some(Api {
-            register_class: RegisterClassW,
-            create_window: CreateWindowExW,
-            def_window_proc: DefWindowProcW,
-            peek_message: PeekMessageW,
-            translate_message: TranslateMessage,
-            dispatch_message: DispatchMessageW,
-            get_dc: GetDC,
-            release_dc: ReleaseDC,
-            stretch_dibits: StretchDIBits,
-            destroy_window: DestroyWindow,
-            get_module_handle: GetModuleHandleW,
-            load_cursor: LoadCursorW,
-        })
     }
 
-    #[cfg(all(cosmo, not(windows)))]
-    fn load_api() -> Option<Api> {
-        let user32 = crate::sys::dlopen(c"user32.dll");
-        let gdi32 = crate::sys::dlopen(c"gdi32.dll");
-        let kernel32 = crate::sys::dlopen(c"kernel32.dll");
-        if user32.is_null() || gdi32.is_null() || kernel32.is_null() {
-            return None;
-        }
-        macro_rules! sym {
-            ($lib:expr, $name:literal) => {{
-                // SAFETY: signatures in Api match the Win32 declarations.
-                let p = unsafe { crate::sys::dlsym($lib, $name) };
-                if p.is_null() {
-                    return None;
-                }
-                unsafe { core::mem::transmute_copy(&p) }
-            }};
-        }
-        Some(Api {
-            register_class: sym!(user32, c"RegisterClassW"),
-            create_window: sym!(user32, c"CreateWindowExW"),
-            def_window_proc: sym!(user32, c"DefWindowProcW"),
-            peek_message: sym!(user32, c"PeekMessageW"),
-            translate_message: sym!(user32, c"TranslateMessage"),
-            dispatch_message: sym!(user32, c"DispatchMessageW"),
-            get_dc: sym!(user32, c"GetDC"),
-            release_dc: sym!(user32, c"ReleaseDC"),
-            stretch_dibits: sym!(gdi32, c"StretchDIBits"),
-            destroy_window: sym!(user32, c"DestroyWindow"),
-            get_module_handle: sym!(kernel32, c"GetModuleHandleW"),
-            load_cursor: sym!(user32, c"LoadCursorW"),
-        })
+    #[cfg(all(cosmo, target_arch = "x86_64", not(windows)))]
+    unsafe extern "win64" fn wnd_proc(hwnd: Hwnd, message: u32, w: usize, l: isize) -> isize {
+        handle_message(hwnd, message, w, l)
+    }
+
+    #[cfg(not(all(cosmo, target_arch = "x86_64", not(windows))))]
+    unsafe extern "system" fn wnd_proc(hwnd: Hwnd, message: u32, w: usize, l: isize) -> isize {
+        handle_message(hwnd, message, w, l)
     }
 
     thread_local! {
         static QUEUE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
-        static DEF_PROC: RefCell<Option<unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize>> =
+        static DEF_PROC: RefCell<Option<DefWindowProcW>> =
             const { RefCell::new(None) };
     }
 
-    unsafe extern "system" fn wnd_proc(hwnd: Hwnd, message: u32, w: usize, l: isize) -> isize {
+    fn handle_message(hwnd: Hwnd, message: u32, w: usize, l: isize) -> isize {
         if let Some(ev) = translate(message, w, l) {
             QUEUE.with(|q| q.borrow_mut().push(ev));
         }
