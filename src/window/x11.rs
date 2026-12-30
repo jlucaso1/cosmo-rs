@@ -93,7 +93,6 @@ mod imp {
         max_request_bytes: usize,
         wm_delete: u32,
         inbox: Vec<u8>,
-        seq: u16,
         unmapped: bool,
     }
 
@@ -111,13 +110,13 @@ mod imp {
         // Xauth records: family u16, then length-prefixed address, number,
         // name, data (all big-endian lengths). Take the first cookie.
         let mut off = 0usize;
-        let take = |data: &[u8], off: &mut usize| -> Option<Vec<u8>> {
+        fn take<'a>(data: &'a [u8], off: &mut usize) -> Option<&'a [u8]> {
             let len = u16::from_be_bytes([*data.get(*off)?, *data.get(*off + 1)?]) as usize;
             *off += 2;
-            let out = data.get(*off..*off + len)?.to_vec();
+            let out = data.get(*off..*off + len)?;
             *off += len;
             Some(out)
-        };
+        }
         while off + 2 <= data.len() {
             off += 2; // family
             let _addr = take(&data, &mut off)?;
@@ -125,7 +124,7 @@ mod imp {
             let name = take(&data, &mut off)?;
             let value = take(&data, &mut off)?;
             if name == b"MIT-MAGIC-COOKIE-1" {
-                return Some(value);
+                return Some(value.to_vec());
             }
         }
         None
@@ -147,7 +146,6 @@ mod imp {
     impl X11Window {
         fn send(&mut self, bytes: &[u8]) -> Result<(), Error> {
             self.stream.write_all(bytes).map_err(|_| Error::Closed)?;
-            self.seq = self.seq.wrapping_add(1);
             Ok(())
         }
 
@@ -156,15 +154,17 @@ mod imp {
         }
 
         fn intern_atom(&mut self, name: &str) -> Result<u32, Error> {
-            let mut req = Vec::with_capacity(8 + pad4(name.len()));
-            req.push(16); // InternAtom
-            req.push(0); // only_if_exists = false
-            req.extend_from_slice(&(((8 + pad4(name.len())) / 4) as u16).to_le_bytes());
-            req.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            req.extend_from_slice(&[0, 0]);
-            req.extend_from_slice(name.as_bytes());
-            req.resize(8 + pad4(name.len()), 0);
-            self.send(&req)?;
+            // The only requests here are WM_PROTOCOLS and WM_DELETE_WINDOW.
+            let mut req = [0u8; 24];
+            if name.len() > req.len() - 8 {
+                return Err(Error::ConnectFailed);
+            }
+            let len = 8 + pad4(name.len());
+            req[0] = 16;
+            req[2] = (len / 4) as u8;
+            req[4] = name.len() as u8;
+            req[8..8 + name.len()].copy_from_slice(name.as_bytes());
+            self.send(&req[..len])?;
             loop {
                 let mut packet = [0u8; 32];
                 self.read_exact(&mut packet)?;
@@ -188,18 +188,14 @@ mod imp {
             Some(c) => (b"MIT-MAGIC-COOKIE-1", c.as_slice()),
             None => (b"", b""),
         };
-        let mut hello = Vec::new();
-        hello.push(b'l');
-        hello.push(0);
-        hello.extend_from_slice(&11u16.to_le_bytes());
-        hello.extend_from_slice(&0u16.to_le_bytes());
-        hello.extend_from_slice(&(auth_name.len() as u16).to_le_bytes());
-        hello.extend_from_slice(&(auth_data.len() as u16).to_le_bytes());
-        hello.extend_from_slice(&[0, 0]);
-        hello.extend_from_slice(auth_name);
-        hello.resize(12 + pad4(auth_name.len()), 0);
-        hello.extend_from_slice(auth_data);
-        hello.resize(12 + pad4(auth_name.len()) + pad4(auth_data.len()), 0);
+        let data_start = 12 + pad4(auth_name.len());
+        let mut hello = vec![0u8; data_start + pad4(auth_data.len())];
+        hello[0] = b'l';
+        hello[2] = 11;
+        hello[6..8].copy_from_slice(&(auth_name.len() as u16).to_le_bytes());
+        hello[8..10].copy_from_slice(&(auth_data.len() as u16).to_le_bytes());
+        hello[12..12 + auth_name.len()].copy_from_slice(auth_name);
+        hello[data_start..data_start + auth_data.len()].copy_from_slice(auth_data);
         stream.write_all(&hello).map_err(|_| Error::ConnectFailed)?;
 
         let mut head = [0u8; 8];
@@ -251,7 +247,6 @@ mod imp {
             },
             wm_delete: 0,
             inbox: Vec::new(),
-            seq: 0,
             unmapped: false,
         };
         let wm_protocols = win.intern_atom("WM_PROTOCOLS")?;
@@ -267,68 +262,55 @@ mod imp {
             | (1 << 15)                  // Exposure
             | (1 << 17)                  // StructureNotify
             | (1 << 21); // FocusChange
-        let mut req = Vec::with_capacity(40);
-        req.push(1);
-        req.push(root_depth);
-        req.extend_from_slice(&10u16.to_le_bytes());
-        req.extend_from_slice(&win.window.to_le_bytes());
-        req.extend_from_slice(&root.to_le_bytes());
-        req.extend_from_slice(&0i16.to_le_bytes());
-        req.extend_from_slice(&0i16.to_le_bytes());
-        req.extend_from_slice(&(win.width as u16).to_le_bytes());
-        req.extend_from_slice(&(win.height as u16).to_le_bytes());
-        req.extend_from_slice(&0u16.to_le_bytes());
-        req.extend_from_slice(&1u16.to_le_bytes()); // InputOutput
-        req.extend_from_slice(&root_visual.to_le_bytes());
-        req.extend_from_slice(&((1u32 << 1) | (1u32 << 11)).to_le_bytes());
-        req.extend_from_slice(&0u32.to_le_bytes()); // back pixel: black
-        req.extend_from_slice(&event_mask.to_le_bytes());
-        win.send(&req)?;
-
-        // ChangeProperty WM_PROTOCOLS = [WM_DELETE_WINDOW], and title.
-        let mut prop = Vec::new();
-        prop.push(18);
-        prop.push(0); // Replace
-        prop.extend_from_slice(&7u16.to_le_bytes());
-        prop.extend_from_slice(&win.window.to_le_bytes());
-        prop.extend_from_slice(&wm_protocols.to_le_bytes());
-        prop.extend_from_slice(&4u32.to_le_bytes()); // ATOM
-        prop.push(32);
-        prop.extend_from_slice(&[0, 0, 0]);
-        prop.extend_from_slice(&1u32.to_le_bytes());
-        prop.extend_from_slice(&win.wm_delete.to_le_bytes());
-        win.send(&prop)?;
-
+        let width = u16::try_from(win.width).map_err(|_| Error::ConnectFailed)?;
+        let height = u16::try_from(win.height).map_err(|_| Error::ConnectFailed)?;
+        let create = [
+            1 | u32::from(root_depth) << 8 | 10 << 16,
+            win.window,
+            root,
+            0,
+            u32::from(width) | u32::from(height) << 16,
+            1 << 16,
+            root_visual,
+            (1 << 1) | (1 << 11),
+            0,
+            event_mask,
+        ];
+        let protocols = [
+            18 | 7 << 16,
+            win.window,
+            wm_protocols,
+            4,
+            32,
+            1,
+            win.wm_delete,
+        ];
         let title = options.title.as_bytes();
-        let mut prop = Vec::new();
-        prop.push(18);
-        prop.push(0);
-        prop.extend_from_slice(&(((24 + pad4(title.len())) / 4) as u16).to_le_bytes());
-        prop.extend_from_slice(&win.window.to_le_bytes());
-        prop.extend_from_slice(&39u32.to_le_bytes()); // WM_NAME
-        prop.extend_from_slice(&31u32.to_le_bytes()); // STRING
-        prop.push(8);
-        prop.extend_from_slice(&[0, 0, 0]);
-        prop.extend_from_slice(&(title.len() as u32).to_le_bytes());
-        prop.extend_from_slice(title);
-        prop.resize(24 + pad4(title.len()), 0);
-        win.send(&prop)?;
-
-        // CreateGC + MapWindow.
-        let mut gc = Vec::with_capacity(16);
-        gc.push(55);
-        gc.push(0);
-        gc.extend_from_slice(&4u16.to_le_bytes());
-        gc.extend_from_slice(&win.gc.to_le_bytes());
-        gc.extend_from_slice(&win.window.to_le_bytes());
-        gc.extend_from_slice(&0u32.to_le_bytes());
-        win.send(&gc)?;
-        let mut map = Vec::with_capacity(8);
-        map.push(8);
-        map.push(0);
-        map.extend_from_slice(&2u16.to_le_bytes());
-        map.extend_from_slice(&win.window.to_le_bytes());
-        win.send(&map)?;
+        let property_size = 24 + pad4(title.len());
+        if property_size > win.max_request_bytes || property_size / 4 > u16::MAX as usize {
+            return Err(Error::ConnectFailed);
+        }
+        // ChangeProperty (WM_NAME, STRING), CreateGC and MapWindow need
+        // no replies. Send all five requests in one socket write.
+        let name = [
+            18 | (property_size as u32 / 4) << 16,
+            win.window,
+            39,
+            31,
+            8,
+            title.len() as u32,
+        ];
+        let gc = [55 | 4 << 16, win.gc, win.window, 0];
+        let map = [8 | 2 << 16, win.window];
+        let mut packet = Vec::with_capacity(40 + 28 + property_size + 16 + 8);
+        packet.extend_from_slice(create.map(u32::to_le_bytes).as_flattened());
+        packet.extend_from_slice(protocols.map(u32::to_le_bytes).as_flattened());
+        packet.extend_from_slice(name.map(u32::to_le_bytes).as_flattened());
+        packet.extend_from_slice(title);
+        packet.resize(40 + 28 + property_size, 0);
+        packet.extend_from_slice(gc.map(u32::to_le_bytes).as_flattened());
+        packet.extend_from_slice(map.map(u32::to_le_bytes).as_flattened());
+        win.send(&packet)?;
         win.stream
             .set_nonblocking(true)
             .map_err(|_| Error::ConnectFailed)?;
