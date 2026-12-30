@@ -63,6 +63,10 @@ Use `Window::draw` to repaint an entire CPU frame. Pass an initially empty
 a released shared buffer. Its previous contents are unspecified. Keep
 `Window::present` when the application already owns the finished pixels.
 
+For byte-oriented renderers, `Framebuffer::as_bytes_mut()` borrows the
+pixel storage including row padding. On little-endian targets each pixel
+has BGRA byte order. Multiply the pixel stride by four for a byte stride.
+
 After a pause or when `suspended()` is true, use `wait()` before polling
 again. A wakeup can require repainting even without input. Wayland
 suspension depends on xdg-shell version 6 and compositor support.

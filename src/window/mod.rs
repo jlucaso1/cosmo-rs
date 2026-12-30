@@ -65,6 +65,20 @@ pub struct Framebuffer<'a> {
 }
 
 impl Framebuffer<'_> {
+    /// Borrow the whole pixel buffer in native byte order, including padding.
+    /// On little-endian targets the bytes of each pixel are B, G, R, A.
+    /// The frame stride remains measured in pixels.
+    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: u32 has no padding or invalid bit patterns. The exclusive
+        // reborrow spans the same allocation with weaker alignment.
+        unsafe {
+            core::slice::from_raw_parts_mut(
+                self.pixels.as_mut_ptr().cast(),
+                core::mem::size_of_val(self.pixels),
+            )
+        }
+    }
+
     pub fn fill(&mut self, argb: u32) {
         for row in 0..self.height as usize {
             let start = row * self.stride as usize;
@@ -278,6 +292,21 @@ pub fn open(options: WindowOptions<'_>) -> Result<Box<dyn Window>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_view_keeps_native_order_and_row_padding() {
+        let mut pixels = [0xff112233, 0, 0];
+        let mut fb = Framebuffer {
+            pixels: &mut pixels,
+            width: 1,
+            height: 2,
+            stride: 2,
+        };
+        let bytes = fb.as_bytes_mut();
+        assert_eq!(&bytes[..4], &0xff112233u32.to_ne_bytes());
+        bytes[8..].copy_from_slice(&0xff445566u32.to_ne_bytes());
+        assert_eq!(pixels, [0xff112233, 0, 0xff445566]);
+    }
 
     #[test]
     fn fill_respects_stride() {
