@@ -96,40 +96,43 @@ pub fn keycode(mac: u16) -> u32 {
 /// Coordinates are window-local with a top-left origin (the caller flips
 /// AppKit's bottom-left origin).
 pub fn translate(kind: u64, key_code: u16, x: i32, y: i32, scroll_dy: i32) -> Option<Event> {
-    match kind {
-        event_type::KEY_DOWN => Some(Event::Key {
-            code: keycode(key_code),
-            pressed: true,
-        }),
-        event_type::KEY_UP => Some(Event::Key {
-            code: keycode(key_code),
-            pressed: false,
-        }),
-        event_type::MOUSE_MOVED => Some(Event::PointerMotion { x, y }),
-        event_type::LEFT_MOUSE_DOWN | event_type::LEFT_MOUSE_UP => Some(Event::PointerButton {
-            button: 1,
-            pressed: kind == event_type::LEFT_MOUSE_DOWN,
-            x,
-            y,
-        }),
-        event_type::OTHER_MOUSE_DOWN | event_type::OTHER_MOUSE_UP => Some(Event::PointerButton {
-            button: 2,
-            pressed: kind == event_type::OTHER_MOUSE_DOWN,
-            x,
-            y,
-        }),
-        event_type::RIGHT_MOUSE_DOWN | event_type::RIGHT_MOUSE_UP => Some(Event::PointerButton {
-            button: 3,
-            pressed: kind == event_type::RIGHT_MOUSE_DOWN,
-            x,
-            y,
-        }),
-        event_type::SCROLL_WHEEL => Some(Event::Scroll {
-            dx: 0,
-            dy: scroll_dy,
-        }),
-        _ => None,
-    }
+    read_event(kind, || key_code, || (x, y), || scroll_dy)
+}
+
+fn read_event(
+    kind: u64,
+    key: impl FnOnce() -> u16,
+    location: impl FnOnce() -> (i32, i32),
+    delta: impl FnOnce() -> i32,
+) -> Option<Event> {
+    use event_type::*;
+    let event = match kind {
+        KEY_DOWN | KEY_UP => Event::Key {
+            code: keycode(key()),
+            pressed: kind == KEY_DOWN,
+        },
+        MOUSE_MOVED => {
+            let (x, y) = location();
+            Event::PointerMotion { x, y }
+        }
+        LEFT_MOUSE_DOWN | LEFT_MOUSE_UP | OTHER_MOUSE_DOWN | OTHER_MOUSE_UP | RIGHT_MOUSE_DOWN
+        | RIGHT_MOUSE_UP => {
+            let (x, y) = location();
+            Event::PointerButton {
+                button: match kind {
+                    LEFT_MOUSE_DOWN | LEFT_MOUSE_UP => 1,
+                    OTHER_MOUSE_DOWN | OTHER_MOUSE_UP => 2,
+                    _ => 3,
+                },
+                pressed: matches!(kind, LEFT_MOUSE_DOWN | OTHER_MOUSE_DOWN | RIGHT_MOUSE_DOWN),
+                x,
+                y,
+            }
+        }
+        SCROLL_WHEEL => Event::Scroll { dx: 0, dy: delta() },
+        _ => return None,
+    };
+    Some(event)
 }
 
 #[cfg(all(feature = "std", any(target_os = "macos", cosmo)))]
@@ -252,7 +255,7 @@ mod imp {
         }
         fn nsstring(&self, s: &str) -> Id {
             let cls = self.class(c"NSString");
-            type F = unsafe extern "C" fn(Id, Sel, *const u8, usize) -> Id;
+            type F = unsafe extern "C" fn(Id, Sel, *const u8, usize, usize) -> Id;
             // SAFETY: initWithBytes:length:encoding: (UTF-8 = 4) on an
             // allocated NSString; bytes are valid for the call.
             unsafe {
@@ -262,6 +265,7 @@ mod imp {
                     self.sel(c"initWithBytes:length:encoding:"),
                     s.as_ptr(),
                     s.len(),
+                    4,
                 )
             }
         }
@@ -470,18 +474,20 @@ mod imp {
                 type U16Fn = unsafe extern "C" fn(Id, Sel) -> u16;
                 type PointFn = unsafe extern "C" fn(Id, Sel) -> Point;
                 type F64Fn = unsafe extern "C" fn(Id, Sel) -> f64;
-                // SAFETY: NSEvent accessors with these signatures.
-                let (kind, key, loc, dy) = unsafe {
-                    (
+                // AppKit raises an exception if keyCode is sent to a non-key event.
+                let translated = unsafe {
+                    read_event(
                         self.rt.send::<U64Fn>()(event, self.rt.sel(c"type")),
-                        self.rt.send::<U16Fn>()(event, self.rt.sel(c"keyCode")),
-                        self.rt.send::<PointFn>()(event, self.rt.sel(c"locationInWindow")),
-                        self.rt.send::<F64Fn>()(event, self.rt.sel(c"scrollingDeltaY")),
+                        || self.rt.send::<U16Fn>()(event, self.rt.sel(c"keyCode")),
+                        || {
+                            let loc =
+                                self.rt.send::<PointFn>()(event, self.rt.sel(c"locationInWindow"));
+                            (loc.x as i32, self.height as i32 - loc.y as i32)
+                        },
+                        || self.rt.send::<F64Fn>()(event, self.rt.sel(c"scrollingDeltaY")) as i32,
                     )
                 };
-                let x = loc.x as i32;
-                let y = self.height as i32 - loc.y as i32;
-                if let Some(ev) = translate(kind, key, x, y, dy as i32) {
+                if let Some(ev) = translated {
                     sink(ev);
                     delivered += 1;
                 }
@@ -532,6 +538,27 @@ mod tests {
         assert_eq!(keycode(0x35), 1); // Escape
         assert_eq!(keycode(0x7B), 105); // Left
         assert!(keycode(0xFF) >= 0x1000);
+    }
+
+    #[test]
+    fn event_accessors_are_specific_to_the_event_type() {
+        let unexpected = || panic!("unrelated event accessor");
+        assert_eq!(read_event(0, unexpected, || panic!(), || panic!()), None);
+        assert_eq!(
+            read_event(event_type::MOUSE_MOVED, unexpected, || (3, 4), || panic!()),
+            Some(Event::PointerMotion { x: 3, y: 4 })
+        );
+        assert_eq!(
+            read_event(event_type::SCROLL_WHEEL, unexpected, || panic!(), || 7),
+            Some(Event::Scroll { dx: 0, dy: 7 })
+        );
+        assert_eq!(
+            read_event(event_type::KEY_UP, || 0x35, || panic!(), || panic!()),
+            Some(Event::Key {
+                code: 1,
+                pressed: false
+            })
+        );
     }
 
     #[test]
