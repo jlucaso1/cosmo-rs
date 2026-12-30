@@ -135,6 +135,14 @@ fn read_event(
     Some(event)
 }
 
+#[cfg(any(test, all(feature = "std", any(target_os = "macos", cosmo))))]
+fn copy_rgba(dst: &mut [u32], src: &[u32]) {
+    for (out, pixel) in dst.iter_mut().zip(src) {
+        let [a, r, g, b] = pixel.to_be_bytes();
+        *out = u32::from_ne_bytes([r, g, b, a]);
+    }
+}
+
 #[cfg(all(feature = "std", any(target_os = "macos", cosmo)))]
 mod imp {
     use super::*;
@@ -464,7 +472,7 @@ mod imp {
                     1,
                     0,
                     space,
-                    1 | (1<<9), // AlphaFirst | ThirtyTwoBitLittleEndian
+                    0, // 8-bit RGBA samples in component order
                     i64::from(w)*4,
                     32,
                 );
@@ -562,7 +570,8 @@ mod imp {
                 }
                 for (y, row) in dst.chunks_exact_mut(w as usize).enumerate() {
                     let start = y * stride;
-                    row.copy_from_slice(
+                    copy_rgba(
+                        row,
                         frame
                             .pixels
                             .get(start..start + w as usize)
@@ -680,6 +689,16 @@ pub fn open(_options: WindowOptions<'_>) -> Result<MacosWindow, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitmap_samples_are_rgba_in_memory() {
+        let mut row = [0; 3];
+        copy_rgba(&mut row, &[0xff102030, 0x80402010, 0]);
+        assert_eq!(
+            row.map(u32::to_ne_bytes),
+            [[16, 32, 48, 255], [64, 32, 16, 128], [0; 4]]
+        );
+    }
 
     #[test]
     fn keycode_table() {
