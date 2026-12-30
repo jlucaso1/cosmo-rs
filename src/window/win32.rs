@@ -262,6 +262,8 @@ mod imp {
                 info: *const BitmapInfoHeader, usage: u32, rop: u32) -> i32;
         }
         "kernel32" {
+            counter: QueryPerformanceCounter(value: *mut i64) -> i32;
+            frequency: QueryPerformanceFrequency(value: *mut i64) -> i32;
             get_module_handle: GetModuleHandleW(name: *const u16) -> *mut c_void;
         }
     }
@@ -277,6 +279,42 @@ mod imp {
     }
 
     static API: OnceLock<Option<Api>> = OnceLock::new();
+    pub(crate) struct PerformanceClock {
+        counter: QueryPerformanceCounter,
+        start: i64,
+        frequency: i64,
+    }
+
+    impl PerformanceClock {
+        pub(crate) fn start() -> Option<Self> {
+            let api = API.get_or_init(load_api).as_ref()?;
+            let mut frequency = 0;
+            let mut start = 0;
+            // LARGE_INTEGER has the layout of a signed 64-bit counter.
+            unsafe {
+                if (api.frequency)(&mut frequency) == 0
+                    || frequency <= 0
+                    || (api.counter)(&mut start) == 0
+                {
+                    return None;
+                }
+            }
+            Some(Self {
+                counter: api.counter,
+                start,
+                frequency,
+            })
+        }
+
+        pub(crate) fn elapsed(&self) -> std::time::Duration {
+            let mut now = 0;
+            // QPC cannot fail on supported Windows versions with a valid out pointer.
+            assert_ne!(unsafe { (self.counter)(&mut now) }, 0);
+            let ticks = now.saturating_sub(self.start).max(0);
+            std::time::Duration::from_secs_f64(ticks as f64 / self.frequency as f64)
+        }
+    }
+
     static CLASS: OnceLock<u16> = OnceLock::new();
 
     thread_local! {
@@ -518,6 +556,8 @@ mod imp {
     }
 }
 
+#[cfg(all(feature = "std", any(windows, cosmo)))]
+pub(crate) use imp::PerformanceClock;
 #[cfg(all(feature = "std", any(windows, cosmo)))]
 pub use imp::Win32Window;
 

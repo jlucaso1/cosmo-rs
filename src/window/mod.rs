@@ -22,6 +22,39 @@ pub mod win32;
 #[cfg(feature = "x11")]
 pub mod x11;
 
+/// Monotonic time for animation and frame deadlines. The APE's Linux
+/// clock can report identical readings across a full render on Wine.
+#[cfg(feature = "std")]
+pub struct FrameClock(Clock);
+
+#[cfg(feature = "std")]
+enum Clock {
+    Standard(std::time::Instant),
+    #[cfg(all(feature = "win32", any(windows, cosmo)))]
+    Windows(win32::PerformanceClock),
+}
+
+#[cfg(feature = "std")]
+impl FrameClock {
+    pub fn start() -> Self {
+        #[cfg(all(feature = "win32", any(windows, cosmo)))]
+        if crate::os::Os::current().is_windows()
+            && let Some(clock) = win32::PerformanceClock::start()
+        {
+            return Self(Clock::Windows(clock));
+        }
+        Self(Clock::Standard(std::time::Instant::now()))
+    }
+
+    pub fn elapsed(&self) -> std::time::Duration {
+        match &self.0 {
+            Clock::Standard(start) => start.elapsed(),
+            #[cfg(all(feature = "win32", any(windows, cosmo)))]
+            Clock::Windows(clock) => clock.elapsed(),
+        }
+    }
+}
+
 /// A CPU framebuffer handed to the window for presentation.
 /// Pixels are `0xAARRGGBB`, rows are `stride` pixels apart.
 pub struct Framebuffer<'a> {
