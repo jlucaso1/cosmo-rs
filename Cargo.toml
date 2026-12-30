@@ -1,6 +1,6 @@
 [package]
 name = "cosmo-rs"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Rust abstraction over Cosmopolitan Libc: one APE binary, GUI included, no SDL or Qt"
