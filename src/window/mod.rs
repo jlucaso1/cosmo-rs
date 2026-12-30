@@ -2,19 +2,19 @@
 //!
 //! One contract, one backend per OS, picked at runtime inside an APE:
 //! - Linux/BSD: X11 and Wayland wire protocols over sockets. No host
-//!   libraries, no `dlopen`, nothing to install.
+//!   libraries for CPU windows.
 //! - Windows: Win32 through `cosmo_dlopen` on system DLLs inside an APE,
 //!   direct linking in a native build. Nothing is embedded or extracted.
 //! - macOS: AppKit through the Objective-C runtime, loaded with
 //!   `cosmo_dlopen` inside an APE, linked directly in a native build.
 //!
-//! Present is a CPU framebuffer. That is deliberate: GPU access from an APE
-//! means loading host drivers, which is a separate, later feature. A CPU
-//! renderer (for example a SIMD software rasterizer) plugs in by writing
-//! pixels and calling [`Window::present`].
+//! CPU renderers write pixels and call [`Window::present`]. The optional
+//! Vulkan path owns the instance and surface and leaves drawing to the caller.
 
 #[cfg(feature = "macos")]
 pub mod macos;
+#[cfg(all(cosmo, feature = "vulkan"))]
+pub mod vulkan;
 #[cfg(feature = "wayland")]
 pub mod wayland;
 #[cfg(feature = "win32")]

@@ -408,6 +408,29 @@ mod imp {
     }
 
     impl MacosWindow {
+        #[cfg(all(cosmo, feature = "vulkan"))]
+        pub(crate) fn metal_layer(&self) -> Result<Id, Error> {
+            let _pool = self.rt.pool();
+            if crate::sys::dlopen(c"/System/Library/Frameworks/QuartzCore.framework/QuartzCore")
+                .is_null()
+            {
+                return Err(Error::Unsupported);
+            }
+            let layer = self.rt.msg_id(self.rt.class(c"CAMetalLayer"), c"layer");
+            if layer.is_null() {
+                return Err(Error::Unsupported);
+            }
+            self.rt.msg_void_id(self.image_view, c"setLayer:", layer);
+            unsafe {
+                self.rt.send::<unsafe extern "C" fn(Id, Sel, i8)>()(
+                    self.image_view,
+                    self.rt.sel(c"setWantsLayer:"),
+                    1,
+                );
+            }
+            Ok(layer)
+        }
+
         fn create_bitmap(&mut self, w: u32, h: u32) -> Result<Id, Error> {
             unsafe {
                 let rep_cls = self.rt.class(c"NSBitmapImageRep");

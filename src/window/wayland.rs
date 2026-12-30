@@ -68,33 +68,46 @@ pub struct Message {
 
 /// Split a byte buffer into complete messages, leaving any partial tail.
 pub fn decode_messages(buf: &mut Vec<u8>) -> Vec<Message> {
-    let mut out = Vec::new();
-    loop {
-        if buf.len() < 8 {
-            break;
-        }
-        let object = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-        let head = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-        let size = (head >> 16) as usize;
-        if size < 8 || !size.is_multiple_of(4) || buf.len() < size {
-            break;
-        }
-        let mut args = Vec::new();
-        for chunk in buf[8..size].as_chunks::<4>().0 {
-            args.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        out.push(Message {
-            object,
-            opcode: (head & 0xffff) as u16,
-            args,
-        });
-        buf.drain(..size);
+    let mut messages = Vec::new();
+    let mut consumed = 0;
+    while let Some((msg, size)) = decode_one(&buf[consumed..]) {
+        messages.push(msg);
+        consumed += size;
     }
-    out
+    buf.drain(..consumed);
+    messages
+}
+
+fn decode_one(buf: &[u8]) -> Option<(Message, usize)> {
+    let header = buf.first_chunk::<8>()?;
+    let object = u32::from_le_bytes(header[..4].try_into().ok()?);
+    let opcode = u16::from_le_bytes([header[4], header[5]]);
+    let size = u16::from_le_bytes([header[6], header[7]]) as usize;
+    if size < 8 || !size.is_multiple_of(4) {
+        return None;
+    }
+    let args = buf
+        .get(8..size)?
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect();
+    Some((
+        Message {
+            object,
+            opcode,
+            args,
+        },
+        size,
+    ))
 }
 
 #[cfg(all(feature = "std", any(target_os = "linux", cosmo)))]
 mod imp {
+    #[cfg(all(cosmo, feature = "vulkan"))]
+    mod client;
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::io::AsRawFd;
@@ -212,8 +225,24 @@ mod imp {
         }
     }
 
+    enum Transport {
+        Wire(UnixStream),
+        #[cfg(all(cosmo, feature = "vulkan"))]
+        Host(Box<client::Client>),
+    }
+
+    impl Transport {
+        fn wire(&mut self) -> Result<&mut UnixStream, Error> {
+            match self {
+                Self::Wire(stream) => Ok(stream),
+                #[cfg(all(cosmo, feature = "vulkan"))]
+                Self::Host(_) => Err(Error::Unsupported),
+            }
+        }
+    }
+
     pub struct WaylandWindow {
-        stream: UnixStream,
+        stream: Transport,
         ids: Ids,
         width: u32,
         height: u32,
@@ -308,13 +337,34 @@ mod imp {
     }
 
     impl WaylandWindow {
-        fn send(&mut self, bytes: &[u8]) -> Result<(), Error> {
-            self.stream.write_all(bytes).map_err(|_| Error::Closed)
+        fn request(&mut self, object: u32, opcode: u16, args: &[u32]) -> Result<(), Error> {
+            match &mut self.stream {
+                Transport::Wire(stream) => stream
+                    .write_all(&encode(object, opcode, args))
+                    .map_err(|_| Error::Closed),
+                #[cfg(all(cosmo, feature = "vulkan"))]
+                Transport::Host(client) => client.request(object, opcode, args),
+            }
+        }
+
+        #[cfg(all(cosmo, feature = "vulkan"))]
+        pub(crate) fn handles(
+            &self,
+        ) -> Result<(*mut core::ffi::c_void, *mut core::ffi::c_void), Error> {
+            match &self.stream {
+                Transport::Host(client) => client.handles(),
+                _ => Err(Error::Unsupported),
+            }
         }
 
         fn destroy(&mut self, id: u32, opcode: u16) -> Result<(), Error> {
-            self.send(&encode(id, opcode, &[]))?;
+            self.request(id, opcode, &[])?;
             self.ids.retired.push(id);
+            #[cfg(all(cosmo, feature = "vulkan"))]
+            if let Transport::Host(client) = &mut self.stream {
+                client.retire(id);
+                self.ids.deleted(id);
+            }
             Ok(())
         }
 
@@ -322,14 +372,14 @@ mod imp {
             let mut args = vec![global];
             args.extend(encode_string(iface));
             args.extend([version, id]);
-            self.send(&encode(REGISTRY, 0, &args))
+            self.request(REGISTRY, 0, &args)
         }
 
         fn extension(&mut self, name: u32, iface: &str, parent: u32) -> Result<u32, Error> {
             let manager = self.ids.alloc();
             self.bind(name, iface, 1, manager)?;
             let id = self.ids.alloc();
-            self.send(&encode(manager, 1, &[id, parent]))?;
+            self.request(manager, 1, &[id, parent])?;
             self.destroy(manager, 0)?;
             Ok(id)
         }
@@ -361,10 +411,10 @@ mod imp {
                 }
             } else if seat.pointer.is_none() {
                 let id = self.ids.alloc();
-                self.send(&encode(seat.id, 0, &[id]))?;
+                self.request(seat.id, 0, &[id])?;
                 let cursor = if let Some(manager) = self.cursor_manager {
                     let device = self.ids.alloc();
-                    self.send(&encode(manager, 1, &[device, id]))?;
+                    self.request(manager, 1, &[device, id])?;
                     Some(device)
                 } else {
                     None
@@ -382,7 +432,7 @@ mod imp {
                 }
             } else if seat.keyboard.is_none() {
                 let id = self.ids.alloc();
-                self.send(&encode(seat.id, 1, &[id]))?;
+                self.request(seat.id, 1, &[id])?;
                 seat.keyboard = Some(id);
             }
             self.seat = Some(seat);
@@ -395,10 +445,18 @@ mod imp {
             let height = scaled(h, units, 120)?;
             buffer_len(width, height)?;
             self.logical_size = Some((w, h));
+            self.update_viewport()?;
             if (width, height) != self.size() {
                 self.width = width;
                 self.height = height;
                 self.events.push(Event::Resize { width, height });
+            }
+            Ok(())
+        }
+
+        fn update_viewport(&mut self) -> Result<(), Error> {
+            if let (Some(scale), Some((w, h))) = (self.scale, self.logical_size) {
+                self.request(scale.viewport, 2, &[w, h])?;
             }
             Ok(())
         }
@@ -422,13 +480,13 @@ mod imp {
                         self.destroy(seat.id, 3)?;
                     }
                 }
-                (WM_BASE, 0, [serial]) => self.send(&encode(WM_BASE, 3, &[*serial]))?,
+                (WM_BASE, 0, [serial]) => self.request(WM_BASE, 3, &[*serial])?,
                 (TOPLEVEL, 0, [w, h, ..]) => {
                     self.pending_size = (*w > 0 && *h > 0).then_some((*w, *h));
                 }
                 (TOPLEVEL, 1, _) => self.events.push(Event::Close),
                 (XDG_SURFACE, 0, [serial]) => {
-                    self.send(&encode(XDG_SURFACE, 4, &[*serial]))?;
+                    self.request(XDG_SURFACE, 4, &[*serial])?;
                     if let Some((w, h)) = self.pending_size.take() {
                         self.resize(w, h)?;
                     } else if self.logical_size.is_none() {
@@ -437,6 +495,7 @@ mod imp {
                             scaled(self.width, 120, units)?,
                             scaled(self.height, 120, units)?,
                         ));
+                        self.update_viewport()?;
                     }
                 }
                 (id, 0, [mode]) if Some(id) == self.decoration => self.decorated = *mode == 2,
@@ -476,7 +535,7 @@ mod imp {
                         if let (0, [serial, SURFACE, _, _], Some(cursor)) =
                             (op, args, pointer.cursor)
                         {
-                            self.send(&encode(cursor, 1, &[*serial, 1]))?;
+                            self.request(cursor, 1, &[*serial, 1])?;
                         }
                     }
                 }
@@ -485,17 +544,29 @@ mod imp {
         }
 
         fn read_batch(&mut self) -> Result<bool, Error> {
+            #[cfg(all(cosmo, feature = "vulkan"))]
+            if let Transport::Host(client) = &self.stream {
+                let messages = client.read(self.logical_size.is_none())?;
+                let received = !messages.is_empty();
+                for msg in messages {
+                    self.dispatch(msg)?;
+                }
+                return Ok(received);
+            }
             let mut buf = [0u8; 8192];
-            match self.stream.read(&mut buf) {
+            match self.stream.wire()?.read(&mut buf) {
                 Ok(0) => return Err(Error::Closed),
                 Ok(n) => self.inbox.extend_from_slice(&buf[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(true),
                 Err(_) => return Err(Error::Closed),
             }
-            for msg in decode_messages(&mut self.inbox) {
+            let mut consumed = 0;
+            while let Some((msg, size)) = decode_one(&self.inbox[consumed..]) {
                 self.dispatch(msg)?;
+                consumed += size;
             }
+            self.inbox.drain(..consumed);
             if self.inbox.len() >= 8 {
                 let size = u16::from_le_bytes([self.inbox[6], self.inbox[7]]);
                 if size < 8 || !size.is_multiple_of(4) {
@@ -516,9 +587,13 @@ mod imp {
             let file = unsafe { std::fs::File::from_raw_fd(fd) };
             file.set_len(len as u64).map_err(|_| Error::ConnectFailed)?;
             let pool = self.ids.alloc();
-            send_with_fd(&self.stream, &encode(SHM, 0, &[pool, len as u32]), fd)?;
+            send_with_fd(
+                self.stream.wire()?,
+                &encode(SHM, 0, &[pool, len as u32]),
+                fd,
+            )?;
             let id = self.ids.alloc();
-            self.send(&encode(pool, 0, &[id, 0, w, h, w * 4, 0]))?;
+            self.request(pool, 0, &[id, 0, w, h, w * 4, 0])?;
             self.destroy(pool, 1)?;
             // MAP_SHARED keeps the backing store alive after closing the fd.
             let ptr = unsafe { mmap(core::ptr::null_mut(), len, 3, 1, fd, 0) };
@@ -533,6 +608,29 @@ mod imp {
                 busy: false,
             })
         }
+    }
+
+    fn commit(id: u32, w: u32, h: u32) -> [u8; 52] {
+        let words = [
+            SURFACE,
+            (20 << 16) | 1,
+            id,
+            0,
+            0, // attach
+            SURFACE,
+            (24 << 16) | 9,
+            0,
+            0,
+            w,
+            h, // damage_buffer
+            SURFACE,
+            (8 << 16) | 6, // commit
+        ];
+        let mut bytes = [0; 52];
+        for (dst, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *dst = word.to_le_bytes();
+        }
+        bytes
     }
 
     fn buffer_len(w: u32, h: u32) -> Result<usize, Error> {
@@ -552,6 +650,18 @@ mod imp {
             format!("{dir}/{display}")
         };
         let stream = UnixStream::connect(&path).map_err(|_| Error::ConnectFailed)?;
+        start(options, Transport::Wire(stream))
+    }
+
+    #[cfg(all(cosmo, feature = "vulkan"))]
+    pub fn open_host(options: WindowOptions<'_>) -> Result<WaylandWindow, Error> {
+        start(
+            options,
+            Transport::Host(Box::new(client::Client::connect()?)),
+        )
+    }
+
+    fn start(options: WindowOptions<'_>, stream: Transport) -> Result<WaylandWindow, Error> {
         let mut win = WaylandWindow {
             stream,
             width: options.width.max(1),
@@ -569,21 +679,28 @@ mod imp {
             decorated: false,
         };
         // wl_display.get_registry, wl_display.sync
-        win.send(&encode(DISPLAY, 1, &[REGISTRY]))?;
-        win.send(&encode(DISPLAY, 0, &[SYNC]))?;
+        win.request(DISPLAY, 1, &[REGISTRY])?;
+        win.request(DISPLAY, 0, &[SYNC])?;
 
         // Read globals until the sync callback fires.
         let mut globals: Vec<(u32, String, u32)> = Vec::new();
         buffer_len(win.width, win.height)?;
         loop {
-            let mut buf = [0u8; 8192];
-            let n = win.stream.read(&mut buf).map_err(|_| Error::Closed)?;
-            if n == 0 {
-                return Err(Error::Closed);
-            }
-            win.inbox.extend_from_slice(&buf[..n]);
+            let messages = match &mut win.stream {
+                Transport::Wire(stream) => {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).map_err(|_| Error::Closed)?;
+                    if n == 0 {
+                        return Err(Error::Closed);
+                    }
+                    win.inbox.extend_from_slice(&buf[..n]);
+                    decode_messages(&mut win.inbox)
+                }
+                #[cfg(all(cosmo, feature = "vulkan"))]
+                Transport::Host(client) => client.read(true)?,
+            };
             let mut done = false;
-            for msg in decode_messages(&mut win.inbox) {
+            for msg in messages {
                 match (msg.object, msg.opcode) {
                     (REGISTRY, 0) => {
                         // global(name, interface, version)
@@ -619,10 +736,10 @@ mod imp {
             }
             win.bind(name, iface, version, id)?;
         }
-        win.send(&encode(COMPOSITOR, 0, &[SURFACE]))?;
-        win.send(&encode(WM_BASE, 2, &[XDG_SURFACE, SURFACE]))?;
-        win.send(&encode(XDG_SURFACE, 1, &[TOPLEVEL]))?;
-        win.send(&encode(TOPLEVEL, 2, &encode_string(options.title)))?;
+        win.request(COMPOSITOR, 0, &[SURFACE])?;
+        win.request(WM_BASE, 2, &[XDG_SURFACE, SURFACE])?;
+        win.request(XDG_SURFACE, 1, &[TOPLEVEL])?;
+        win.request(TOPLEVEL, 2, &encode_string(options.title))?;
         if let Some((name, _)) = global("zxdg_decoration_manager_v1") {
             win.decoration = Some(win.extension(name, "zxdg_decoration_manager_v1", TOPLEVEL)?);
         }
@@ -637,7 +754,7 @@ mod imp {
             });
         }
         if let Some(id) = win.decoration {
-            win.send(&encode(id, 1, &[2]))?;
+            win.request(id, 1, &[2])?;
         }
         if let Some((name, _)) = global("wp_cursor_shape_manager_v1") {
             let id = win.ids.alloc();
@@ -649,7 +766,7 @@ mod imp {
         }
         // The initial commit must be empty. No buffer may be attached
         // until the compositor's matching xdg_surface.configure is acked.
-        win.send(&encode(SURFACE, 6, &[]))?;
+        win.request(SURFACE, 6, &[])?;
         while win.logical_size.is_none() {
             win.read_batch()?;
         }
@@ -702,22 +819,27 @@ mod imp {
                 row.copy_from_slice(frame.pixels.get(start..end).ok_or(Error::ConnectFailed)?);
             }
             buffer.busy = true;
-            if let (Some(scale), Some((lw, lh))) = (self.scale, self.logical_size) {
-                self.send(&encode(scale.viewport, 2, &[lw, lh]))?;
-            }
-            self.send(&encode(SURFACE, 1, &[id, 0, 0]))?;
-            self.send(&encode(SURFACE, 9, &[0, 0, w, h]))?;
-            self.send(&encode(SURFACE, 6, &[]))
+            self.stream
+                .wire()?
+                .write_all(&commit(id, w, h))
+                .map_err(|_| Error::Closed)
         }
 
         fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
-            self.stream
-                .set_nonblocking(true)
-                .map_err(|_| Error::Closed)?;
-            while self.read_batch()? {}
-            self.stream
-                .set_nonblocking(false)
-                .map_err(|_| Error::Closed)?;
+            match &mut self.stream {
+                Transport::Wire(stream) => {
+                    stream.set_nonblocking(true).map_err(|_| Error::Closed)?;
+                    while self.read_batch()? {}
+                    self.stream
+                        .wire()?
+                        .set_nonblocking(false)
+                        .map_err(|_| Error::Closed)?;
+                }
+                #[cfg(all(cosmo, feature = "vulkan"))]
+                Transport::Host(_) => {
+                    self.read_batch()?;
+                }
+            }
             let n = self.events.len();
             for event in self.events.drain(..) {
                 sink(event);
@@ -797,6 +919,14 @@ mod imp {
         }
 
         #[test]
+        fn frame_transaction_matches_the_protocol() {
+            let mut expected = encode(SURFACE, 1, &[42, 0, 0]);
+            expected.extend(encode(SURFACE, 9, &[0, 0, 960, 600]));
+            expected.extend(encode(SURFACE, 6, &[]));
+            assert_eq!(commit(42, 960, 600).as_slice(), expected);
+        }
+
+        #[test]
         fn shm_size_fits_a_signed_protocol_word() {
             assert_eq!(buffer_len(960, 600), Ok(2_304_000));
             assert!(buffer_len(0, 600).is_err());
@@ -808,6 +938,8 @@ mod imp {
 
 #[cfg(all(feature = "std", any(target_os = "linux", cosmo)))]
 pub use imp::WaylandWindow;
+#[cfg(all(cosmo, feature = "vulkan"))]
+pub(crate) use imp::open_host;
 
 #[cfg(all(feature = "std", any(target_os = "linux", cosmo)))]
 pub fn open(options: WindowOptions<'_>) -> Result<WaylandWindow, Error> {

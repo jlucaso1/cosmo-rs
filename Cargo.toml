@@ -1,6 +1,6 @@
 [package]
 name = "cosmo-rs"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Rust abstraction over Cosmopolitan Libc: one APE binary, GUI included, no SDL or Qt"
@@ -17,6 +17,7 @@ std = []
 # Window/input/software present. Backends are picked at runtime inside an APE;
 # on a native build only the host backend is compiled.
 window = []
+vulkan = ["std", "x11", "wayland", "win32", "macos"]
 x11 = ["window"]
 wayland = ["window"]
 win32 = ["window"]

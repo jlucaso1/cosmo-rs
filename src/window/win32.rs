@@ -448,6 +448,16 @@ mod imp {
         }
     }
 
+    #[cfg(all(cosmo, feature = "vulkan"))]
+    impl Win32Window {
+        pub(crate) fn handles(&self) -> (Hwnd, Hwnd) {
+            (
+                unsafe { (self.api.get_module_handle)(core::ptr::null()) },
+                self.hwnd,
+            )
+        }
+    }
+
     impl Window for Win32Window {
         fn size(&self) -> (u32, u32) {
             (self.width, self.height)

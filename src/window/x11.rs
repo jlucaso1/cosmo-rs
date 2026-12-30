@@ -334,6 +334,20 @@ mod imp {
     }
 
     impl X11Window {
+        #[cfg(all(cosmo, feature = "vulkan"))]
+        pub(crate) fn mapped_id(&mut self) -> Result<u32, Error> {
+            // Round-trip the wire connection before a second XCB connection
+            // uses the XID. Events preceding the reply stay in the inbox.
+            self.stream
+                .set_nonblocking(false)
+                .map_err(|_| Error::Closed)?;
+            self.intern_atom("WM_PROTOCOLS")?;
+            self.stream
+                .set_nonblocking(true)
+                .map_err(|_| Error::Closed)?;
+            Ok(self.window)
+        }
+
         fn present_inner(&mut self, frame: &Framebuffer<'_>) -> Result<(), Error> {
             let w = frame.width.min(self.width);
             let h = frame.height.min(self.height);
