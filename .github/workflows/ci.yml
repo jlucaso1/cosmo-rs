@@ -79,6 +79,8 @@ jobs:
         with:
           path: ~/.cache/cosmo-rs
           key: cosmocc-4.0.2
+      - name: Check the optional Vulkan surface code
+        run: RUSTFLAGS="--cfg cosmo" cargo check --locked --lib --features vulkan
       - name: Build APE with cargo-cosmo (the consumer route)
         run: |
           cargo install --path crates/cargo-cosmo

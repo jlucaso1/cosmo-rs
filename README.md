@@ -2,8 +2,8 @@
 
 Rust abstraction over [Cosmopolitan Libc](https://github.com/jart/cosmopolitan):
 one Actually Portable Executable (APE) that runs on Linux, Windows, macOS and
-the BSDs, GUI included. No SDL, no Qt, no host libraries on Linux, zero
-runtime dependencies.
+the BSDs. The CPU path uses no third-party libraries on Linux. The optional
+Vulkan path loads the host graphics stack.
 
 Consumed as a git dependency, not published on crates.io:
 
@@ -30,8 +30,9 @@ The library crate is named `cosmo`, so code writes `cosmo::os::Os::current()`.
     linking natively. Nothing embedded or extracted.
   - `macos` — AppKit via the Objective-C runtime, `cosmo_dlopen` in an
     APE, direct linking natively. No Objective-C source.
-- Present is a CPU framebuffer by design. GPU from an APE means loading
-  host drivers; that is a later, separate feature.
+- CPU presentation uses a framebuffer. The optional `vulkan` feature
+  exposes a host-owned instance and surface in APE builds. It never
+  links a Vulkan loader or bundles a driver.
 
 ## Status
 
@@ -54,6 +55,25 @@ Window dimensions are drawable pixels. On Wayland, fractional scaling
 uses the compositor's preferred scale for both the viewport and pointer
 coordinates. If the compositor declines server decorations and X11 is
 available, the default window uses X11 for managed borders and controls.
+
+## Vulkan in an APE
+
+Enable `vulkan` and call `cosmo::window::vulkan::open`. Keep the returned
+window alive until all device and swapchain resources have dropped.
+Use `instance()`, `surface()` and `resolve()` with a renderer that accepts
+host handles. A Windows x64 export needs the Win64 ABI. Linux functions
+use Cosmopolitan's host TLS trampoline. Poll events on the window thread
+and pass the current drawable size to the renderer.
+
+| Host | Surface | Runtime requirements |
+|---|---|---|
+| Linux X11 | XCB | libvulkan.so.1 and libxcb.so.1 |
+| Linux Wayland | Wayland | libvulkan.so.1 and libwayland-client.so.0 with wl_display_dispatch_timeout |
+| Windows x64 | Win32 | vulkan-1.dll and a Vulkan driver |
+| macOS | Metal | Vulkan loader or MoltenVK and QuartzCore, unverified in an APE |
+
+The CPU path requires none of these libraries. GPU startup fails if the
+loader, platform support or a required entry point is unavailable.
 
 ## Use it in your crate
 

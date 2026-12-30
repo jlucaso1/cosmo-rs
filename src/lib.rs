@@ -1,8 +1,8 @@
 //! Rust abstraction over [Cosmopolitan Libc](https://github.com/jart/cosmopolitan).
 //!
 //! One Actually Portable Executable (APE) that runs on Linux, Windows, macOS
-//! and the BSDs, GUI included, with no SDL, no Qt and no host libraries on
-//! Linux. Zero runtime dependencies; every backend is a feature.
+//! and the BSDs. CPU windows on Linux use the wire protocols directly.
+//! The optional Vulkan surface loads the host graphics libraries at runtime.
 //!
 //! Layers:
 //! - [`sys`]: raw FFI to the Cosmopolitan runtime. The only unsafe boundary.
