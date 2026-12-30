@@ -197,7 +197,17 @@ pub fn open(options: WindowOptions<'_>) -> Result<Box<dyn Window>, Error> {
             #[cfg(feature = "wayland")]
             {
                 if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                    return wayland::open(options).map(|w| Box::new(w) as Box<dyn Window>);
+                    let window = wayland::open(WindowOptions { ..options })?;
+                    // Without server decorations a bare xdg_toplevel has no
+                    // title bar. Prefer a managed X11 window when available.
+                    #[cfg(all(feature = "x11", any(target_os = "linux", cosmo)))]
+                    if !window.decorated
+                        && std::env::var_os("DISPLAY").is_some()
+                        && let Ok(managed) = x11::open(options)
+                    {
+                        return Ok(Box::new(managed));
+                    }
+                    return Ok(Box::new(window));
                 }
             }
             #[cfg(feature = "x11")]

@@ -1,9 +1,7 @@
 //! Wayland backend: the wire protocol over a socket, no host libraries.
 //!
-//! Binds `wl_compositor`, `wl_shm` and `xdg_wm_base`, presents a CPU
-//! framebuffer through an shm buffer, and reports close/resize. Seat input
-//! (keyboard/pointer) is the remaining piece; the protocol encode/decode
-//! layer below is pure and unit-tested on every platform.
+//! Uses xdg-shell, shared memory, seat input and optional compositor
+//! decorations and fractional scaling.
 
 use super::{Error, Event, Framebuffer, Window, WindowOptions};
 
@@ -48,11 +46,15 @@ pub fn decode_string(words: &[u32], word: usize) -> Option<(String, usize)> {
         return Some((String::new(), 1));
     }
     let data_words = len.div_ceil(4);
+    let data = words.get(word + 1..)?.get(..data_words)?;
     let mut bytes = Vec::with_capacity(len);
-    for i in 0..data_words {
-        bytes.extend_from_slice(&words.get(word + 1 + i)?.to_le_bytes());
+    for value in data {
+        bytes.extend_from_slice(&value.to_le_bytes());
     }
-    bytes.truncate(len - 1); // drop NUL
+    if bytes[len - 1] != 0 {
+        return None;
+    }
+    bytes.truncate(len - 1);
     Some((String::from_utf8_lossy(&bytes).into_owned(), 1 + data_words))
 }
 
@@ -74,7 +76,7 @@ pub fn decode_messages(buf: &mut Vec<u8>) -> Vec<Message> {
         let object = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
         let head = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
         let size = (head >> 16) as usize;
-        if size < 8 || buf.len() < size {
+        if size < 8 || !size.is_multiple_of(4) || buf.len() < size {
             break;
         }
         let mut args = Vec::new();
@@ -108,37 +110,144 @@ mod imp {
     const SURFACE: u32 = 7;
     const XDG_SURFACE: u32 = 8;
     const TOPLEVEL: u32 = 9;
-    const POOL: u32 = 10;
-    const BUFFER: u32 = 11;
+
+    #[derive(Clone, Copy)]
+    struct Scale {
+        viewport: u32,
+        fractional: u32,
+        units: u32,
+    }
+
+    fn scaled(value: u32, numerator: u32, denominator: u32) -> Result<u32, Error> {
+        let rounded = (u64::from(value) * u64::from(numerator) + u64::from(denominator / 2))
+            / u64::from(denominator);
+        i32::try_from(rounded.max(1))
+            .map(|v| v as u32)
+            .map_err(|_| Error::ConnectFailed)
+    }
+
+    struct Pointer {
+        id: u32,
+        cursor: Option<u32>,
+        position: Option<(i32, i32)>,
+    }
+
+    impl Pointer {
+        fn event(&mut self, opcode: u16, args: &[u32], scale: u32) -> Option<Event> {
+            let coord =
+                |v: u32| (i64::from(v as i32) * i64::from(scale)).div_euclid(256 * 120) as i32;
+            match (opcode, args) {
+                (0, [_, SURFACE, x, y]) | (2, [_, x, y]) => {
+                    let (x, y) = (coord(*x), coord(*y));
+                    self.position = Some((x, y));
+                    Some(Event::PointerMotion { x, y })
+                }
+                (1, [_, SURFACE]) => {
+                    self.position = None;
+                    None
+                }
+                (3, [_, _, button, state @ 0..=1]) => {
+                    let (x, y) = self.position?;
+                    let button = match button {
+                        0x110 => 1,
+                        0x112 => 2,
+                        0x111 => 3,
+                        _ => return None,
+                    };
+                    Some(Event::PointerButton {
+                        button,
+                        pressed: *state == 1,
+                        x,
+                        y,
+                    })
+                }
+                (4, [_, axis @ 0..=1, value]) => {
+                    let delta = (*value as i32) / 256;
+                    let (dx, dy) = if *axis == 0 { (0, delta) } else { (delta, 0) };
+                    Some(Event::Scroll { dx, dy })
+                }
+                _ => None,
+            }
+        }
+    }
+
+    fn keyboard_event(opcode: u16, args: &[u32]) -> Option<Event> {
+        match (opcode, args) {
+            (1, [_, SURFACE, ..]) => Some(Event::Focus(true)),
+            (2, [_, SURFACE]) => Some(Event::Focus(false)),
+            (3, [_, _, code, state @ 0..=1]) => Some(Event::Key {
+                code: *code,
+                pressed: *state == 1,
+            }),
+            _ => None,
+        }
+    }
+
+    struct Seat {
+        global: u32,
+        id: u32,
+        pointer: Option<Pointer>,
+        keyboard: Option<u32>,
+    }
+
+    #[derive(Default)]
+    struct Ids {
+        next: u32,
+        retired: Vec<u32>,
+        free: Vec<u32>,
+    }
+
+    impl Ids {
+        fn alloc(&mut self) -> u32 {
+            self.free.pop().unwrap_or_else(|| {
+                self.next += 1;
+                TOPLEVEL + self.next
+            })
+        }
+
+        fn deleted(&mut self, id: u32) {
+            if let Some(i) = self.retired.iter().position(|&v| v == id) {
+                self.free.push(self.retired.swap_remove(i));
+            }
+        }
+    }
 
     pub struct WaylandWindow {
         stream: UnixStream,
+        ids: Ids,
         width: u32,
         height: u32,
         inbox: Vec<u8>,
-        pool: Option<Pool>,
-        configured: bool,
+        events: Vec<Event>,
+        buffers: Vec<Buffer>,
+        logical_size: Option<(u32, u32)>,
+        pending_size: Option<(u32, u32)>,
+        scale: Option<Scale>,
+        seat: Option<Seat>,
+        cursor_manager: Option<u32>,
+        decoration: Option<u32>,
+        pub(crate) decorated: bool,
     }
 
-    struct Pool {
+    struct Buffer {
+        id: u32,
         ptr: *mut u8,
         len: usize,
-        width: u32,
-        height: u32,
+        size: (u32, u32),
+        busy: bool,
     }
 
-    // The pool mapping is owned by this window and only touched through
-    // &mut self.
-    unsafe impl Send for Pool {}
+    // A mapping is only written through &mut self after wl_buffer.release.
+    unsafe impl Send for Buffer {}
 
-    impl Drop for Pool {
+    impl Drop for Buffer {
         fn drop(&mut self) {
-            // SAFETY: ptr/len come from our own mmap in create_pool.
-            unsafe { libc_munmap(self.ptr.cast(), self.len) };
+            unsafe { munmap(self.ptr.cast(), self.len) };
         }
     }
 
     unsafe extern "C" {
+        fn memfd_create(name: *const core::ffi::c_char, flags: u32) -> i32;
         fn mmap(
             addr: *mut core::ffi::c_void,
             len: usize,
@@ -149,11 +258,6 @@ mod imp {
         ) -> *mut core::ffi::c_void;
         fn munmap(addr: *mut core::ffi::c_void, len: usize) -> i32;
         fn sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> isize;
-    }
-
-    unsafe fn libc_munmap(addr: *mut core::ffi::c_void, len: usize) {
-        // SAFETY: forwarded contract.
-        unsafe { munmap(addr, len) };
     }
 
     #[repr(C)]
@@ -195,10 +299,12 @@ mod imp {
         };
         // SAFETY: msg/iov/control are valid for the call; fd is open.
         let sent = unsafe { sendmsg(stream.as_raw_fd(), &msg, 0) };
-        if sent < 0 {
+        if sent <= 0 {
             return Err(Error::Closed);
         }
-        Ok(())
+        (&*stream)
+            .write_all(&bytes[sent as usize..])
+            .map_err(|_| Error::Closed)
     }
 
     impl WaylandWindow {
@@ -206,96 +312,235 @@ mod imp {
             self.stream.write_all(bytes).map_err(|_| Error::Closed)
         }
 
-        fn pump(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
-            let mut buf = [0u8; 8192];
-            loop {
-                match self.stream.read(&mut buf) {
-                    Ok(0) => return Err(Error::Closed),
-                    Ok(n) => self.inbox.extend_from_slice(&buf[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => return Err(Error::Closed),
-                }
-            }
-            let mut delivered = 0;
-            for msg in decode_messages(&mut self.inbox) {
-                match (msg.object, msg.opcode) {
-                    // xdg_surface.configure(serial): ack it.
-                    (XDG_SURFACE, 0) => {
-                        if let Some(serial) = msg.args.first() {
-                            let ack = encode(XDG_SURFACE, 4, &[*serial]);
-                            self.send(&ack)?;
-                            self.configured = true;
-                        }
-                    }
-                    // xdg_toplevel.configure(w, h, states)
-                    (TOPLEVEL, 0) => {
-                        let w = msg.args.first().copied().unwrap_or(0) as i32;
-                        let h = msg.args.get(1).copied().unwrap_or(0) as i32;
-                        if w > 0 && h > 0 && (w as u32 != self.width || h as u32 != self.height) {
-                            self.width = w as u32;
-                            self.height = h as u32;
-                            sink(Event::Resize {
-                                width: self.width,
-                                height: self.height,
-                            });
-                            delivered += 1;
-                        }
-                    }
-                    // xdg_toplevel.close
-                    (TOPLEVEL, 1) => {
-                        sink(Event::Close);
-                        delivered += 1;
-                    }
-                    // xdg_wm_base.ping(serial): pong.
-                    (WM_BASE, 0) => {
-                        if let Some(serial) = msg.args.first() {
-                            let pong = encode(WM_BASE, 3, &[*serial]);
-                            self.send(&pong)?;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Ok(delivered)
+        fn destroy(&mut self, id: u32, opcode: u16) -> Result<(), Error> {
+            self.send(&encode(id, opcode, &[]))?;
+            self.ids.retired.push(id);
+            Ok(())
         }
 
-        fn create_pool(&mut self, width: u32, height: u32) -> Result<(), Error> {
-            let len = (width * height * 4) as usize;
-            let path = format!("/dev/shm/cosmo-{}", std::process::id());
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)
-                .map_err(|_| Error::ConnectFailed)?;
-            file.set_len(len as u64).map_err(|_| Error::ConnectFailed)?;
-            // SAFETY: fd is open and sized; MAP_SHARED so the compositor
-            // sees our writes.
-            let ptr = unsafe {
-                mmap(
-                    core::ptr::null_mut(),
-                    len,
-                    0x1 | 0x2, // PROT_READ|PROT_WRITE
-                    0x1,       // MAP_SHARED
-                    file.as_raw_fd(),
-                    0,
-                )
+        fn bind(&mut self, global: u32, iface: &str, version: u32, id: u32) -> Result<(), Error> {
+            let mut args = vec![global];
+            args.extend(encode_string(iface));
+            args.extend([version, id]);
+            self.send(&encode(REGISTRY, 0, &args))
+        }
+
+        fn extension(&mut self, name: u32, iface: &str, parent: u32) -> Result<u32, Error> {
+            let manager = self.ids.alloc();
+            self.bind(name, iface, 1, manager)?;
+            let id = self.ids.alloc();
+            self.send(&encode(manager, 1, &[id, parent]))?;
+            self.destroy(manager, 0)?;
+            Ok(id)
+        }
+
+        fn add_seat(&mut self, global: u32, version: u32) -> Result<(), Error> {
+            if self.seat.is_none() && version >= 5 {
+                let id = self.ids.alloc();
+                self.bind(global, "wl_seat", 5, id)?;
+                self.seat = Some(Seat {
+                    global,
+                    id,
+                    pointer: None,
+                    keyboard: None,
+                });
+            }
+            Ok(())
+        }
+
+        fn capabilities(&mut self, flags: u32) -> Result<(), Error> {
+            let Some(mut seat) = self.seat.take() else {
+                return Ok(());
             };
+            if flags & 1 == 0 {
+                if let Some(pointer) = seat.pointer.take() {
+                    if let Some(cursor) = pointer.cursor {
+                        self.destroy(cursor, 0)?;
+                    }
+                    self.destroy(pointer.id, 1)?;
+                }
+            } else if seat.pointer.is_none() {
+                let id = self.ids.alloc();
+                self.send(&encode(seat.id, 0, &[id]))?;
+                let cursor = if let Some(manager) = self.cursor_manager {
+                    let device = self.ids.alloc();
+                    self.send(&encode(manager, 1, &[device, id]))?;
+                    Some(device)
+                } else {
+                    None
+                };
+                seat.pointer = Some(Pointer {
+                    id,
+                    cursor,
+                    position: None,
+                });
+            }
+            if flags & 2 == 0 {
+                if let Some(keyboard) = seat.keyboard.take() {
+                    self.destroy(keyboard, 0)?;
+                    self.events.push(Event::Focus(false));
+                }
+            } else if seat.keyboard.is_none() {
+                let id = self.ids.alloc();
+                self.send(&encode(seat.id, 1, &[id]))?;
+                seat.keyboard = Some(id);
+            }
+            self.seat = Some(seat);
+            Ok(())
+        }
+
+        fn resize(&mut self, w: u32, h: u32) -> Result<(), Error> {
+            let units = self.scale.map_or(120, |s| s.units);
+            let width = scaled(w, units, 120)?;
+            let height = scaled(h, units, 120)?;
+            buffer_len(width, height)?;
+            self.logical_size = Some((w, h));
+            if (width, height) != self.size() {
+                self.width = width;
+                self.height = height;
+                self.events.push(Event::Resize { width, height });
+            }
+            Ok(())
+        }
+
+        fn dispatch(&mut self, msg: Message) -> Result<(), Error> {
+            let args = msg.args.as_slice();
+            match (msg.object, msg.opcode, args) {
+                (DISPLAY, 0, _) => return Err(Error::Closed),
+                (DISPLAY, 1, [id]) => self.ids.deleted(*id),
+                (REGISTRY, 0, [name, ..]) => {
+                    if let Some((iface, used)) = decode_string(args, 1)
+                        && iface == "wl_seat"
+                        && let Some(version) = args.get(used + 1)
+                    {
+                        self.add_seat(*name, *version)?;
+                    }
+                }
+                (REGISTRY, 1, [name]) if self.seat.as_ref().is_some_and(|s| s.global == *name) => {
+                    self.capabilities(0)?;
+                    if let Some(seat) = self.seat.take() {
+                        self.destroy(seat.id, 3)?;
+                    }
+                }
+                (WM_BASE, 0, [serial]) => self.send(&encode(WM_BASE, 3, &[*serial]))?,
+                (TOPLEVEL, 0, [w, h, ..]) => {
+                    self.pending_size = (*w > 0 && *h > 0).then_some((*w, *h));
+                }
+                (TOPLEVEL, 1, _) => self.events.push(Event::Close),
+                (XDG_SURFACE, 0, [serial]) => {
+                    self.send(&encode(XDG_SURFACE, 4, &[*serial]))?;
+                    if let Some((w, h)) = self.pending_size.take() {
+                        self.resize(w, h)?;
+                    } else if self.logical_size.is_none() {
+                        let units = self.scale.map_or(120, |s| s.units);
+                        self.logical_size = Some((
+                            scaled(self.width, 120, units)?,
+                            scaled(self.height, 120, units)?,
+                        ));
+                    }
+                }
+                (id, 0, [mode]) if Some(id) == self.decoration => self.decorated = *mode == 2,
+                (id, 0, [units]) if self.scale.is_some_and(|s| id == s.fractional) => {
+                    if *units == 0 {
+                        return Err(Error::Closed);
+                    }
+                    if let Some(scale) = self.scale.as_mut() {
+                        scale.units = *units;
+                    }
+                    if let Some((w, h)) = self.logical_size {
+                        self.resize(w, h)?;
+                    }
+                }
+                (id, 0, []) => {
+                    if let Some(buffer) = self.buffers.iter_mut().find(|b| b.id == id) {
+                        buffer.busy = false;
+                    }
+                }
+                (id, 0, [flags]) if self.seat.as_ref().is_some_and(|s| s.id == id) => {
+                    self.capabilities(*flags)?
+                }
+                (id, op, _) => {
+                    let Some(seat) = &mut self.seat else {
+                        return Ok(());
+                    };
+                    if seat.keyboard == Some(id) {
+                        if let Some(event) = keyboard_event(op, args) {
+                            self.events.push(event);
+                        }
+                    } else if let Some(pointer) = seat.pointer.as_mut().filter(|p| p.id == id) {
+                        if let Some(event) =
+                            pointer.event(op, args, self.scale.map_or(120, |s| s.units))
+                        {
+                            self.events.push(event);
+                        }
+                        if let (0, [serial, SURFACE, _, _], Some(cursor)) =
+                            (op, args, pointer.cursor)
+                        {
+                            self.send(&encode(cursor, 1, &[*serial, 1]))?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn read_batch(&mut self) -> Result<bool, Error> {
+            let mut buf = [0u8; 8192];
+            match self.stream.read(&mut buf) {
+                Ok(0) => return Err(Error::Closed),
+                Ok(n) => self.inbox.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(true),
+                Err(_) => return Err(Error::Closed),
+            }
+            for msg in decode_messages(&mut self.inbox) {
+                self.dispatch(msg)?;
+            }
+            if self.inbox.len() >= 8 {
+                let size = u16::from_le_bytes([self.inbox[6], self.inbox[7]]);
+                if size < 8 || !size.is_multiple_of(4) {
+                    return Err(Error::Closed);
+                }
+            }
+            Ok(true)
+        }
+
+        fn create_buffer(&mut self) -> Result<Buffer, Error> {
+            use std::os::fd::FromRawFd;
+            let (w, h) = self.size();
+            let len = buffer_len(w, h)?;
+            let fd = unsafe { memfd_create(c"cosmo".as_ptr(), 1) };
+            if fd < 0 {
+                return Err(Error::ConnectFailed);
+            }
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            file.set_len(len as u64).map_err(|_| Error::ConnectFailed)?;
+            let pool = self.ids.alloc();
+            send_with_fd(&self.stream, &encode(SHM, 0, &[pool, len as u32]), fd)?;
+            let id = self.ids.alloc();
+            self.send(&encode(pool, 0, &[id, 0, w, h, w * 4, 0]))?;
+            self.destroy(pool, 1)?;
+            // MAP_SHARED keeps the backing store alive after closing the fd.
+            let ptr = unsafe { mmap(core::ptr::null_mut(), len, 3, 1, fd, 0) };
             if ptr as isize == -1 {
                 return Err(Error::ConnectFailed);
             }
-            let req = encode(SHM, 0, &[POOL, len as u32]); // wl_shm.create_pool
-            send_with_fd(&self.stream, &req, file.as_raw_fd())?;
-            let _ = std::fs::remove_file(&path);
-            self.pool = Some(Pool {
+            Ok(Buffer {
+                id,
                 ptr: ptr.cast(),
                 len,
-                width,
-                height,
-            });
-            Ok(())
+                size: (w, h),
+                busy: false,
+            })
         }
+    }
+
+    fn buffer_len(w: u32, h: u32) -> Result<usize, Error> {
+        w.checked_mul(h)
+            .and_then(|n| n.checked_mul(4))
+            .filter(|n| (1..=i32::MAX as u32).contains(n))
+            .map(|n| n as usize)
+            .ok_or(Error::ConnectFailed)
     }
 
     pub fn open(options: WindowOptions<'_>) -> Result<WaylandWindow, Error> {
@@ -312,8 +557,16 @@ mod imp {
             width: options.width.max(1),
             height: options.height.max(1),
             inbox: Vec::new(),
-            pool: None,
-            configured: false,
+            ids: Ids::default(),
+            events: Vec::new(),
+            buffers: Vec::new(),
+            logical_size: None,
+            pending_size: None,
+            scale: None,
+            seat: None,
+            cursor_manager: None,
+            decoration: None,
+            decorated: false,
         };
         // wl_display.get_registry, wl_display.sync
         win.send(&encode(DISPLAY, 1, &[REGISTRY]))?;
@@ -321,7 +574,7 @@ mod imp {
 
         // Read globals until the sync callback fires.
         let mut globals: Vec<(u32, String, u32)> = Vec::new();
-        win.stream.set_nonblocking(false).ok();
+        buffer_len(win.width, win.height)?;
         loop {
             let mut buf = [0u8; 8192];
             let n = win.stream.read(&mut buf).map_err(|_| Error::Closed)?;
@@ -349,33 +602,57 @@ mod imp {
                 break;
             }
         }
-        let bind =
-            |win: &mut WaylandWindow, iface: &str, id: u32, want: u32| -> Result<(), Error> {
-                let (name, _, version) = globals
-                    .iter()
-                    .find(|(_, i, _)| i == iface)
-                    .ok_or(Error::Unsupported)?;
-                let mut args = vec![*name];
-                args.extend(encode_string(iface));
-                args.push((*version).min(want));
-                args.push(id);
-                win.send(&encode(REGISTRY, 0, &args))
-            };
-        bind(&mut win, "wl_compositor", COMPOSITOR, 4)?;
-        bind(&mut win, "wl_shm", SHM, 1)?;
-        bind(&mut win, "xdg_wm_base", WM_BASE, 2)?;
-        // wl_compositor.create_surface, xdg_wm_base.get_xdg_surface,
-        // xdg_surface.get_toplevel, set_title, wl_surface.commit
+        let global = |iface: &str| {
+            globals
+                .iter()
+                .find(|(_, i, _)| i == iface)
+                .map(|(name, _, version)| (*name, *version))
+        };
+        for (iface, id, version) in [
+            ("wl_compositor", COMPOSITOR, 4),
+            ("wl_shm", SHM, 1),
+            ("xdg_wm_base", WM_BASE, 1),
+        ] {
+            let (name, offered) = global(iface).ok_or(Error::Unsupported)?;
+            if offered < version {
+                return Err(Error::Unsupported);
+            }
+            win.bind(name, iface, version, id)?;
+        }
         win.send(&encode(COMPOSITOR, 0, &[SURFACE]))?;
         win.send(&encode(WM_BASE, 2, &[XDG_SURFACE, SURFACE]))?;
         win.send(&encode(XDG_SURFACE, 1, &[TOPLEVEL]))?;
-        let mut args = encode_string(options.title);
-        win.send(&encode(TOPLEVEL, 2, &args))?;
-        args.clear();
+        win.send(&encode(TOPLEVEL, 2, &encode_string(options.title)))?;
+        if let Some((name, _)) = global("zxdg_decoration_manager_v1") {
+            win.decoration = Some(win.extension(name, "zxdg_decoration_manager_v1", TOPLEVEL)?);
+        }
+        if let (Some((vp, _)), Some((fs, _))) = (
+            global("wp_viewporter"),
+            global("wp_fractional_scale_manager_v1"),
+        ) {
+            win.scale = Some(Scale {
+                viewport: win.extension(vp, "wp_viewporter", SURFACE)?,
+                fractional: win.extension(fs, "wp_fractional_scale_manager_v1", SURFACE)?,
+                units: 120,
+            });
+        }
+        if let Some(id) = win.decoration {
+            win.send(&encode(id, 1, &[2]))?;
+        }
+        if let Some((name, _)) = global("wp_cursor_shape_manager_v1") {
+            let id = win.ids.alloc();
+            win.bind(name, "wp_cursor_shape_manager_v1", 1, id)?;
+            win.cursor_manager = Some(id);
+        }
+        if let Some((name, version)) = global("wl_seat") {
+            win.add_seat(name, version)?;
+        }
+        // The initial commit must be empty. No buffer may be attached
+        // until the compositor's matching xdg_surface.configure is acked.
         win.send(&encode(SURFACE, 6, &[]))?;
-        win.stream
-            .set_nonblocking(true)
-            .map_err(|_| Error::ConnectFailed)?;
+        while win.logical_size.is_none() {
+            win.read_batch()?;
+        }
         Ok(win)
     }
 
@@ -385,40 +662,146 @@ mod imp {
         }
 
         fn present(&mut self, frame: &Framebuffer<'_>) -> Result<(), Error> {
-            let _ = self.pump(&mut |_| {});
-            let (w, h) = (self.width, self.height);
-            let stale = self
-                .pool
-                .as_ref()
-                .map(|p| p.width != w || p.height != h)
-                .unwrap_or(true);
-            if stale {
-                self.pool = None;
-                self.create_pool(w, h)?;
-                // wl_shm_pool.create_buffer(id, offset, w, h, stride, format)
-                // format 0 = ARGB8888.
-                self.send(&encode(POOL, 0, &[BUFFER, 0, w, h, w * 4, 0]))?;
-            }
-            if let Some(pool) = &self.pool {
-                // SAFETY: pool mapping is width*height*4 bytes, owned here.
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut(pool.ptr.cast::<u32>(), (w * h) as usize)
-                };
-                for y in 0..h.min(frame.height) as usize {
-                    let src = y * frame.stride as usize;
-                    let n = w.min(frame.width) as usize;
-                    dst[y * w as usize..y * w as usize + n]
-                        .copy_from_slice(&frame.pixels[src..src + n]);
+            // Keep at most three buffers in flight. Waiting for release can
+            // also read input, so dispatch always queues events for poll.
+            let index = loop {
+                if let Some(i) = self.buffers.iter().position(|b| !b.busy) {
+                    if self.buffers[i].size == self.size() {
+                        break i;
+                    }
+                    let old = self.buffers.swap_remove(i);
+                    self.destroy(old.id, 0)?;
+                } else if self.buffers.len() < 3 {
+                    let buffer = self.create_buffer()?;
+                    self.buffers.push(buffer);
+                    break self.buffers.len() - 1;
+                } else {
+                    self.read_batch()?;
+                    if self.events.contains(&Event::Close) {
+                        return Ok(());
+                    }
                 }
+            };
+            let (w, h) = self.size();
+            if (frame.width, frame.height) != (w, h) {
+                return Ok(());
             }
-            // wl_surface.attach(buffer, 0, 0), damage_buffer, commit
-            self.send(&encode(SURFACE, 1, &[BUFFER, 0, 0]))?;
+            let buffer = &mut self.buffers[index];
+            let id = buffer.id;
+            // The mapping has exactly w*h pixels and the compositor released it.
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(buffer.ptr.cast::<u32>(), buffer.len / 4) };
+            let width = w as usize;
+            let stride = frame.stride as usize;
+            if stride < width {
+                return Err(Error::ConnectFailed);
+            }
+            for (y, row) in dst.chunks_exact_mut(width).enumerate() {
+                let start = y.checked_mul(stride).ok_or(Error::ConnectFailed)?;
+                let end = start.checked_add(width).ok_or(Error::ConnectFailed)?;
+                row.copy_from_slice(frame.pixels.get(start..end).ok_or(Error::ConnectFailed)?);
+            }
+            buffer.busy = true;
+            if let (Some(scale), Some((lw, lh))) = (self.scale, self.logical_size) {
+                self.send(&encode(scale.viewport, 2, &[lw, lh]))?;
+            }
+            self.send(&encode(SURFACE, 1, &[id, 0, 0]))?;
             self.send(&encode(SURFACE, 9, &[0, 0, w, h]))?;
             self.send(&encode(SURFACE, 6, &[]))
         }
 
         fn poll(&mut self, sink: &mut dyn FnMut(Event)) -> Result<usize, Error> {
-            self.pump(sink)
+            self.stream
+                .set_nonblocking(true)
+                .map_err(|_| Error::Closed)?;
+            while self.read_batch()? {}
+            self.stream
+                .set_nonblocking(false)
+                .map_err(|_| Error::Closed)?;
+            let n = self.events.len();
+            for event in self.events.drain(..) {
+                sink(event);
+            }
+            Ok(n)
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn keyboard_codes_are_already_evdev() {
+            assert_eq!(
+                keyboard_event(1, &[8, SURFACE, 0]),
+                Some(Event::Focus(true))
+            );
+            for code in [1, 16, 57] {
+                for state in [0, 1] {
+                    assert_eq!(
+                        keyboard_event(3, &[8, 10, code, state]),
+                        Some(Event::Key {
+                            code,
+                            pressed: state == 1
+                        })
+                    );
+                }
+            }
+            assert_eq!(keyboard_event(3, &[8, 10, 1]), None);
+            assert_eq!(keyboard_event(2, &[8, SURFACE]), Some(Event::Focus(false)));
+        }
+
+        #[test]
+        fn pointer_and_viewport_use_the_same_scale() {
+            assert_eq!(scaled(960, 120, 180), Ok(640));
+            assert_eq!(scaled(400, 180, 120), Ok(600));
+            let mut pointer = Pointer {
+                id: 20,
+                cursor: None,
+                position: None,
+            };
+            assert_eq!(
+                pointer.event(0, &[3, SURFACE, 320 * 256, 200 * 256], 180),
+                Some(Event::PointerMotion { x: 480, y: 300 })
+            );
+            assert_eq!(
+                pointer.event(2, &[4, 384, (-128i32) as u32], 180),
+                Some(Event::PointerMotion { x: 2, y: -1 })
+            );
+            for (raw, button) in [(0x110, 1), (0x111, 3), (0x112, 2)] {
+                assert_eq!(
+                    pointer.event(3, &[1, 2, raw, 1], 180),
+                    Some(Event::PointerButton {
+                        button,
+                        pressed: true,
+                        x: 2,
+                        y: -1
+                    })
+                );
+            }
+            pointer.event(1, &[9, SURFACE], 180);
+            assert_eq!(pointer.event(3, &[1, 2, 0x110, 0], 180), None);
+        }
+
+        #[test]
+        fn only_acknowledged_ids_are_reused() {
+            let mut ids = Ids::default();
+            let first = ids.alloc();
+            ids.retired.push(first);
+            let live = ids.alloc();
+            assert_ne!(first, live);
+            ids.deleted(live);
+            ids.deleted(first);
+            ids.deleted(first);
+            assert_eq!(ids.alloc(), first);
+            assert_eq!(ids.alloc(), live + 1);
+        }
+
+        #[test]
+        fn shm_size_fits_a_signed_protocol_word() {
+            assert_eq!(buffer_len(960, 600), Ok(2_304_000));
+            assert!(buffer_len(0, 600).is_err());
+            assert!(buffer_len(32768, 16384).is_err());
+            assert!(buffer_len(u32::MAX, 2).is_err());
         }
     }
 }
