@@ -20,16 +20,22 @@ const COSMOCC_SHA256: &str = "85b8c37a406d862e656ad4ec14be9f6ce474c1b436b9615e91
 const NIGHTLY: &str = "nightly-2026-11-13";
 
 fn target_spec(arch: &str) -> String {
-    let (llvm, cpu, layout) = match arch {
+    // Match the pinned nightly. On ARM, Darwin owns x18 and Cosmopolitan
+    // keeps the thread pointer in x28. The profiling flags are x86-only.
+    let (llvm, cpu, layout, features, link_args) = match arch {
         "aarch64" => (
             "aarch64-unknown-linux-musl",
             "generic",
-            "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32",
+            "+v8a,+neon,+reserve-x18,+reserve-x28",
+            r#""-static""#,
         ),
         _ => (
             "x86_64-unknown-linux-musl",
             "x86-64",
             "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            "",
+            r#""-static", "-pg", "-mnop-mcount""#,
         ),
     };
     format!(
@@ -39,6 +45,7 @@ fn target_spec(arch: &str) -> String {
   "arch": "{arch}",
   "data-layout": "{layout}",
   "cpu": "{cpu}",
+  "features": "{features}",
   "os": "linux",
   "env": "musl",
   "panic-strategy": "abort",
@@ -64,7 +71,7 @@ fn target_spec(arch: &str) -> String {
   "max-atomic-width": 64,
   "linker-flavor": "gcc",
   "linker": "cargo-cosmo",
-  "pre-link-args": {{ "gcc": ["-static", "-pg", "-mnop-mcount"] }},
+  "pre-link-args": {{ "gcc": [{link_args}] }},
   "stack-probes": {{ "kind": "none" }},
   "target-family": ["unix"]
 }}"#
@@ -382,6 +389,8 @@ fn build(opts: &BuildOpts) -> Result<PathBuf, String> {
         apelink
             .arg("-l")
             .arg(cosmocc.join("bin/ape-aarch64.elf"))
+            .arg("-M")
+            .arg(cosmocc.join("bin/ape-m1.c"))
             .arg(&dbg)
             .arg(&dbg_arm);
     } else {
@@ -561,6 +570,15 @@ mod tests {
     fn spec_names_linker() {
         assert!(target_spec("x86_64").contains("\"linker\": \"cargo-cosmo\""));
         assert!(target_spec("aarch64").contains("aarch64-unknown-linux-musl"));
+    }
+
+    #[test]
+    fn arm_target_reserves_host_and_tls_registers_without_x86_flags() {
+        let arm = target_spec("aarch64");
+        assert!(arm.contains("+reserve-x18"));
+        assert!(arm.contains("+reserve-x28"));
+        assert!(!arm.contains("-mnop-mcount"));
+        assert!(target_spec("x86_64").contains("-mnop-mcount"));
     }
 }
 

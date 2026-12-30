@@ -2,3 +2,5 @@
 /toolchain
 *.com
 *.com.dbg
+
+/targets/aarch64-unknown-linux-cosmo.json

@@ -85,7 +85,7 @@ jobs:
         run: |
           cargo install --path crates/cargo-cosmo
           cargo cosmo init
-          cargo cosmo build --example hello --features window,x11,wayland,win32,macos
+          cargo cosmo build --fat --example hello --features window,x11,wayland,win32,macos
           cp target/cosmo/hello.com target/hello.com
       - name: Run APE via sh on Linux, assert OS detection
         env:

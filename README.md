@@ -40,7 +40,7 @@ The library crate is named `cosmo`, so code writes `cosmo::os::Os::current()`.
 |---|---|---|---|
 | Linux x86-64 | CI | CI (X11 under Xvfb) | CI (`sh hello.com`, X11 under Xvfb) |
 | Windows x86-64 | CI | CI (real window on runner) | CI (Wine under Xvfb, open, present and poll) |
-| macOS arm64 | CI | CI (real window on runner) | not yet (needs arm64/fat APE) |
+| macOS arm64 | CI | CI (real window on runner) | `--fat` with the Apple silicon loader |
 | Wayland | protocol unit tests | headless Weston | CI (Weston) |
 | BSDs | compile via cosmo cfg check | untested | untested |
 
@@ -48,8 +48,7 @@ Wine 11.23 runs the x86-64 APE. Ubuntu 26.04's Wine 10 repeatedly fails
 to map shared memory during Cosmopolitan startup, before `main`.
 
 The APE `hello` example is ~0.87 MB single-arch x86-64 with all backends.
-Known gaps include macOS text input/IME and
-fat x86-64+arm64 APE via `apelink` (doubles size, opt-in later).
+macOS text composition and IME remain outside the window API.
 
 Window dimensions are drawable pixels. On Wayland, fractional scaling
 uses the compositor's preferred scale for both the viewport and pointer
@@ -102,13 +101,20 @@ cargo install --git https://github.com/jlucaso1/cosmo-rs cargo-cosmo
 cargo cosmo init
 cargo cosmo build            # -> target/cosmo/<name>.com, size printed
 cargo cosmo run
-cargo cosmo build --fat      # x86-64 + arm64 in one file (doubles size)
+cargo cosmo build --fat      # x86-64 and arm64 in one file
 cargo cosmo build --example hello --features window,x11,wayland,win32,macos
 ```
 
 `cargo cosmo` downloads the pinned cosmocc once (checksum-verified, cached
 under `~/.cache/cosmo-rs`), handles `build-std` and the target spec, and
 acts as the linker itself. Native builds stay plain `cargo build`.
+
+Run `cargo cosmo init` again after upgrading an older ARM target spec.
+The fat executable includes the Apple silicon loader source. On a Mac,
+run it with `sh` and install the Xcode command line tools for the first
+launch. Cosmopolitan 4.0.2 cannot load AppKit dynamically on Intel macOS.
+The [GUI example](https://github.com/jlucaso1/cosmo-gui-example) can
+also bundle a native Intel executable for Darling.
 
 ## Build
 
