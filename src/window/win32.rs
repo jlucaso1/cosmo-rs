@@ -116,7 +116,7 @@ mod imp {
     use super::*;
     use core::ffi::c_void;
     use std::cell::RefCell;
-    use std::collections::BTreeMap;
+    use std::collections::HashMap;
     use std::sync::OnceLock;
 
     type Hwnd = *mut c_void;
@@ -317,8 +317,31 @@ mod imp {
 
     static CLASS: OnceLock<u16> = OnceLock::new();
 
+    // The only keys are HWNDs allocated by the window manager. Their low
+    // bits carry alignment and slot information. Mix the full word so the
+    // bucket index and the high-bit fingerprint both vary.
+    #[derive(Default)]
+    struct HandleHash(u64);
+
+    impl std::hash::Hasher for HandleHash {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write_usize(&mut self, handle: usize) {
+            self.0 = (handle as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            self.0 ^= self.0 >> 32;
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for byte in bytes {
+                self.write_usize((self.0 as usize).rotate_left(5) ^ usize::from(*byte));
+            }
+        }
+    }
+
+    type Queues = HashMap<Hwnd, Vec<Event>, std::hash::BuildHasherDefault<HandleHash>>;
+
     thread_local! {
-        static QUEUES: RefCell<BTreeMap<Hwnd, Vec<Event>>> = const { RefCell::new(BTreeMap::new()) };
+        static QUEUES: RefCell<Queues> = const { RefCell::new(Queues::with_hasher(std::hash::BuildHasherDefault::new())) };
     }
 
     fn handle_message(hwnd: Hwnd, message: u32, w: usize, l: isize) -> isize {
